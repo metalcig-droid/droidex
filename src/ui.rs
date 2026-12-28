@@ -1,0 +1,650 @@
+use crate::apps::App as PhoneApp;
+use crate::device::{Status, Target};
+use crate::dex::{self, Tools};
+use crate::guide::{self, STEPS, WELCOME};
+use crate::platform::{self, MENU_NAME};
+use crate::layout::{Cell, LAYOUTS};
+use crate::screen::{self, Size};
+use eframe::egui::{
+    self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Spinner, Stroke, TextEdit, Ui, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(0x1f, 0x4f, 0xd8);
+const GREEN: Color32 = Color32::from_rgb(0x1a, 0x8f, 0x5a);
+const RED: Color32 = Color32::from_rgb(0xc9, 0x3a, 0x3a);
+
+#[derive(Default)]
+struct Shared {
+    status: Option<Status>,
+    running: bool,
+    busy: Option<&'static str>,
+    message: Option<Message>,
+    /// 이 창이 떠 있는 모니터의 해상도
+    monitor: Option<Size>,
+    /// 직접 고른 해상도. 없으면 자동.
+    resolution: Option<Size>,
+    fullscreen: bool,
+    /// 앱 목록과 그 목록을 읽은 폰
+    apps: Option<(String, Vec<PhoneApp>)>,
+}
+
+struct Message {
+    text: String,
+    error: bool,
+}
+
+pub struct App {
+    tools: Arc<Tools>,
+    shared: Arc<Mutex<Shared>>,
+    welcome: bool,
+    auto_start: bool,
+    installed: bool,
+    /// 실행 중에 해상도를 바꿔 다시 시작해야 적용되는 상태
+    needs_restart: bool,
+    /// 앱 목록 화면을 보고 있는지
+    show_apps: bool,
+    search: String,
+}
+
+fn bold() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    let regular = FontData::from_static(include_bytes!("../assets/fonts/Pretendard-Regular.otf"));
+    let heavy = FontData::from_static(include_bytes!("../assets/fonts/Pretendard-Bold.otf"));
+    fonts.font_data.insert("regular".into(), Arc::new(regular));
+    fonts.font_data.insert("bold".into(), Arc::new(heavy));
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.insert(family, vec!["regular".into()]);
+    }
+    fonts.families.insert(bold(), vec!["bold".into()]);
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|s| {
+        for font in s.text_styles.values_mut() {
+            font.size = font.size.max(15.0);
+        }
+        s.spacing.item_spacing = vec2(10.0, 10.0);
+        s.spacing.button_padding = vec2(16.0, 9.0);
+        s.interaction.selectable_labels = false;
+        let text = if s.visuals.dark_mode { 205 } else { 50 };
+        s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(text);
+        for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active] {
+            w.corner_radius = CornerRadius::same(8);
+        }
+    });
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, tools: Tools) -> Self {
+        setup_style(&cc.egui_ctx);
+        let config = dex::load_config();
+        let first_time = !config.started_once;
+        let app = Self {
+            tools: Arc::new(tools),
+            shared: Arc::new(Mutex::new(Shared {
+                resolution: config.resolution,
+                fullscreen: config.fullscreen,
+                ..Default::default()
+            })),
+            welcome: first_time,
+            auto_start: config.auto_start,
+            installed: dex::is_installed(),
+            needs_restart: false,
+            show_apps: false,
+            search: String::new(),
+        };
+        #[cfg(debug_assertions)]
+        let app = Self { welcome: first_time && demo().is_none(), ..app };
+        app.watch(cc.egui_ctx.clone(), config.auto_start && !first_time);
+        app
+    }
+
+    /// 폰 상태를 계속 살핀다. `auto_start`면 앱을 열었을 때 한 번 DeX를 바로 시작한다.
+    /// 무선으로 폰을 찾는 데 몇 초 걸리므로 그동안은 기다린다.
+    fn watch(&self, ctx: egui::Context, mut auto_start: bool) {
+        let (tools, shared) = (self.tools.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let mut cache = HashMap::new();
+            let opened = Instant::now();
+            loop {
+                let status = tools.status(&mut cache);
+                let running = tools.running().is_some();
+                let start = match &status {
+                    Status::Ready(t) if auto_start && !running && t.dex => Some(t.clone()),
+                    _ => None,
+                };
+                auto_start &= match status {
+                    Status::Ready(_) => false,
+                    Status::Locked => true,
+                    _ => opened.elapsed() < Duration::from_secs(10),
+                };
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.status = Some(status);
+                    s.running = running;
+                }
+                ctx.request_repaint();
+                if let Some(target) = start {
+                    start_dex(&ctx, &tools, &shared, target);
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+        });
+    }
+
+    fn act(&self, ctx: &egui::Context, busy: &'static str, work: impl FnOnce(&Tools) -> Result<(), String> + Send + 'static) {
+        act(ctx, &self.tools, &self.shared, busy, work);
+    }
+}
+
+fn act(
+    ctx: &egui::Context,
+    tools: &Arc<Tools>,
+    shared: &Arc<Mutex<Shared>>,
+    busy: &'static str,
+    work: impl FnOnce(&Tools) -> Result<(), String> + Send + 'static,
+) {
+    let (ctx, tools, shared) = (ctx.clone(), tools.clone(), shared.clone());
+    {
+        let mut s = shared.lock().unwrap();
+        s.busy = Some(busy);
+        s.message = None;
+    }
+    std::thread::spawn(move || {
+        let result = work(&tools);
+        let running = tools.running().is_some();
+        let mut s = shared.lock().unwrap();
+        s.busy = None;
+        s.running = running;
+        if let Err(text) = result {
+            s.message = Some(Message { text, error: true });
+        }
+        drop(s);
+        ctx.request_repaint();
+    });
+}
+
+fn start_dex(ctx: &egui::Context, tools: &Arc<Tools>, shared: &Arc<Mutex<Shared>>, target: Target) {
+    let chosen = shared.clone();
+    act(ctx, tools, shared, "DeX를 시작하고 있습니다…", move |t| t.start(&target, dex_screen(&chosen)));
+}
+
+/// DeX 해상도와 전체 화면 여부. 앱을 연 직후에는 모니터 정보가 올 때까지 잠깐 기다린다.
+fn dex_screen(shared: &Mutex<Shared>) -> (Size, bool) {
+    for _ in 0..20 {
+        {
+            let s = shared.lock().unwrap();
+            if s.monitor.is_some() || (s.resolution.is_some() && !s.fullscreen) {
+                return choose_screen(&s);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    choose_screen(&shared.lock().unwrap())
+}
+
+fn choose_screen(s: &Shared) -> (Size, bool) {
+    if s.fullscreen {
+        return (screen::full(s.monitor), true);
+    }
+    (s.resolution.unwrap_or_else(|| screen::auto(s.monitor)), false)
+}
+
+fn monitor_size(ctx: &egui::Context) -> Option<Size> {
+    ctx.input(|i| {
+        let v = i.viewport();
+        // egui는 화면 배율과 확대 비율로 나눈 값을 주므로 실제 픽셀로 되돌린다.
+        let size = v.monitor_size? * i.pixels_per_point;
+        Some((size.x.round() as u32, size.y.round() as u32))
+    })
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let monitor = monitor_size(&ctx);
+        let (status, running, busy, message) = {
+            let mut s = self.shared.lock().unwrap();
+            s.monitor = monitor.or(s.monitor);
+            let m = s.message.as_ref().map(|m| (m.text.clone(), m.error));
+            (s.status.clone(), s.running, s.busy, m)
+        };
+        #[cfg(debug_assertions)]
+        let (status, running, busy) = demo().unwrap_or((status, running, busy));
+
+        let bg = ui.visuals().panel_fill;
+        let side = Frame::new().fill(bg).inner_margin(Margin::symmetric(28, 14));
+
+        Panel::bottom("footer").frame(side).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.spacing_mut().icon_width = 20.0;
+                if ui.checkbox(&mut self.auto_start, "앱을 열면 DeX 바로 시작").changed() {
+                    let on = self.auto_start;
+                    let _ = dex::update_config(|c| c.auto_start = on);
+                }
+                if !self.welcome && ui.button("처음 사용 안내").clicked() {
+                    self.welcome = true;
+                }
+                if !self.installed
+                    && ui.button(format!("{MENU_NAME}에 추가")).on_hover_text("다음부터 앱 목록에서 'DroiDex'를 찾아 실행합니다").clicked()
+                {
+                    let result = dex::install_to_menu();
+                    self.installed = result.is_ok();
+                    let (text, error) = match result {
+                        Ok(()) => (format!("{MENU_NAME}에 추가했습니다. 이제 앱 목록에서 'DroiDex'로 실행할 수 있습니다."), false),
+                        Err(e) => (e, true),
+                    };
+                    self.shared.lock().unwrap().message = Some(Message { text, error });
+                }
+            });
+        });
+
+        CentralPanel::default().frame(side).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some((text, error)) = message
+                    && banner(ui, &text, error)
+                {
+                    self.shared.lock().unwrap().message = None;
+                }
+                if self.welcome {
+                    if welcome(ui) {
+                        self.welcome = false;
+                    }
+                } else if let Some(text) = busy {
+                    waiting(ui, text);
+                } else if let Some(Status::Ready(target)) = &status
+                    && (self.show_apps || !target.dex)
+                {
+                    self.apps_page(ui, &ctx, target);
+                } else if running {
+                    self.running_page(ui, &ctx, status.as_ref());
+                } else if let Some(status) = status {
+                    self.guide_page(ui, &ctx, &status);
+                } else {
+                    waiting(ui, "폰을 찾고 있습니다…");
+                }
+            });
+        });
+    }
+}
+
+impl App {
+    fn running_page(&mut self, ui: &mut Ui, ctx: &egui::Context, status: Option<&Status>) {
+        stepper(ui, STEPS.len());
+        title(ui, "DeX가 실행 중입니다");
+        lead(ui, "이 창은 닫아도 DeX는 계속 실행됩니다. 끝낼 때는 DeX 창을 닫거나 아래 버튼을 누르세요.");
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.add_sized([180.0, 46.0], Button::new(RichText::new("DeX 종료").size(17.0))).clicked() {
+                self.act(ctx, "DeX를 종료하고 있습니다…", |t| {
+                    t.stop();
+                    Ok(())
+                });
+            }
+            if let Some(Status::Ready(target)) = status
+                && ui.add_sized([200.0, 46.0], Button::new(RichText::new("최근 앱 화면 닫기").size(17.0))).clicked()
+            {
+                let target = target.clone();
+                self.act(ctx, "최근 앱 화면을 닫고 있습니다…", move |t| t.close_recents(&target));
+            }
+            self.apps_button(ui, 46.0);
+        });
+        if let Some(Status::Ready(target)) = status {
+            ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
+                ui.label(RichText::new("창 정렬").size(16.0));
+                for (name, cells) in LAYOUTS {
+                    if layout_button(ui, name, cells) {
+                        let target = target.clone();
+                        self.act(ctx, "창을 정렬하고 있습니다…", move |t| t.arrange(&target, cells));
+                    }
+                }
+            });
+        }
+        self.needs_restart |= self.resolution_picker(ui);
+        if self.needs_restart
+            && let Some(Status::Ready(target)) = status
+        {
+            lead(ui, "바꾼 해상도는 DeX를 다시 시작하면 적용됩니다. DeX에서 열어 둔 앱은 종료됩니다.");
+            if primary(ui, "다시 시작") {
+                self.needs_restart = false;
+                let (target, chosen) = (target.clone(), self.shared.clone());
+                self.act(ctx, "DeX를 다시 시작하고 있습니다…", move |t| {
+                    t.stop();
+                    t.start(&target, dex_screen(&chosen))
+                });
+            }
+        }
+        ui.add_space(12.0);
+        tips(
+            ui,
+            &[
+                "창 정렬은 최근에 쓴 창부터 왼쪽 위 칸에 놓습니다. 크게 볼 창을 먼저 클릭한 뒤 누르세요.",
+                "전체 화면은 왼쪽 Alt+F로 켜고 끕니다. 이 창으로 돌아오려면 Alt+Tab을 누르세요.",
+                "한글과 영문은 Shift+Space로 전환합니다. PC의 한/영 상태와는 별개입니다.",
+                "최근 앱 화면(|||)이 열린 채 안 닫히면 위의 '최근 앱 화면 닫기'를 누르세요. 열린 앱은 종료되지 않습니다.",
+                "DeX 창을 닫으면 그 안에서 열어 둔 앱도 종료됩니다. 작업을 저장한 뒤 닫으세요.",
+                "무선이 끊기거나 버벅이면 해상도를 낮추거나, PC를 유선 랜에 연결하거나, USB로 사용해 보세요.",
+            ],
+        );
+    }
+
+    /// 해상도 선택 목록. 바꾸면 저장하고 true.
+    fn resolution_picker(&self, ui: &mut Ui) -> bool {
+        let (monitor, current) = {
+            let s = self.shared.lock().unwrap();
+            (s.monitor, (s.fullscreen, s.resolution.filter(|_| !s.fullscreen)))
+        };
+        let name = |(fullscreen, size): (bool, Option<Size>)| match size {
+            None if fullscreen => {
+                let (w, h) = screen::full(monitor);
+                format!("전체 화면 ({w}×{h})")
+            }
+            None => {
+                let (w, h) = screen::auto(monitor);
+                format!("모니터에 맞춤 ({w}×{h})")
+            }
+            Some((w, h)) => match screen::PRESETS.iter().find(|p| p.0 == (w, h)) {
+                Some((_, label)) => format!("{label} ({w}×{h})"),
+                None => format!("{w}×{h}"),
+            },
+        };
+        let mut choice = current;
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            ui.label(RichText::new("DeX 해상도").size(16.0));
+            ComboBox::from_id_salt("resolution").width(300.0).height(360.0).selected_text(name(choice)).show_ui(ui, |ui| {
+                for auto in [(false, None), (true, None)] {
+                    ui.selectable_value(&mut choice, auto, name(auto));
+                }
+                for (size, _) in screen::PRESETS {
+                    let fixed = (false, Some(size));
+                    ui.selectable_value(&mut choice, fixed, name(fixed));
+                }
+            });
+        });
+        if choice == current {
+            return false;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            (s.fullscreen, s.resolution) = choice;
+        }
+        let _ = dex::update_config(|c| (c.fullscreen, c.resolution) = choice);
+        true
+    }
+
+    fn apps_button(&mut self, ui: &mut Ui, height: f32) {
+        self.show_apps |= ui.add_sized([180.0, height], Button::new(RichText::new("앱을 창으로 열기").size(17.0))).clicked();
+    }
+
+    /// 폰의 앱 목록. 누르면 그 앱이 독립된 PC 창으로 열린다.
+    fn apps_page(&mut self, ui: &mut Ui, ctx: &egui::Context, target: &Target) {
+        ui.horizontal(|ui| {
+            if target.dex && ui.button("< DeX로 돌아가기").clicked() {
+                self.show_apps = false;
+            }
+            title(ui, "앱을 창으로 열기");
+        });
+        lead(ui, &format!("{}. 앱을 누르면 PC 창으로 열립니다.", guide::phone_summary(target)));
+
+        let (apps, failed) = {
+            let s = self.shared.lock().unwrap();
+            let apps = s.apps.as_ref().filter(|(id, _)| *id == target.id).map(|(_, apps)| apps.clone());
+            (apps, s.message.as_ref().is_some_and(|m| m.error))
+        };
+        let mut reload = apps.is_none() && !failed;
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut self.search).hint_text("앱 이름 검색").desired_width(260.0).margin(Margin::symmetric(12, 9)));
+            reload |= ui.button("새로고침").clicked();
+            if !target.wireless && ui.button("무선으로 전환").on_hover_text("전환한 뒤 케이블을 뽑고 앱을 여세요").clicked() {
+                let usb = target.clone();
+                self.act(ctx, "무선으로 전환하고 있습니다…", move |t| t.go_wireless(&usb).map(|_| ()));
+            }
+        });
+        if reload {
+            let (target, shared) = (target.clone(), self.shared.clone());
+            self.act(ctx, "폰에서 앱 목록을 읽고 있습니다…", move |t| {
+                let apps = t.list_apps(&target)?;
+                shared.lock().unwrap().apps = Some((target.id, apps));
+                Ok(())
+            });
+        }
+
+        let search = self.search.trim().to_lowercase();
+        let found: Vec<PhoneApp> =
+            apps.unwrap_or_default().into_iter().filter(|a| a.name.to_lowercase().contains(&search)).collect();
+        const COLUMNS: usize = 3;
+        let width = (ui.available_width() - 10.0 * (COLUMNS - 1) as f32) / COLUMNS as f32;
+        for row in found.chunks(COLUMNS) {
+            ui.horizontal(|ui| {
+                for app in row {
+                    let button = Button::new(RichText::new(&app.name).size(15.5)).truncate();
+                    if ui.add_sized([width, 40.0], button).on_hover_text(&app.package).clicked() {
+                        let (target, app) = (target.clone(), app.clone());
+                        self.act(ctx, "앱을 열고 있습니다…", move |t| t.open_app(&target, &app));
+                    }
+                }
+            });
+        }
+        ui.add_space(8.0);
+        tips(
+            ui,
+            &[
+                "창 크기를 바꾸면 앱 화면도 맞춰 바뀝니다. 창을 닫으면 그 앱도 종료되니 작업을 저장한 뒤 닫으세요.",
+                "한글과 영문은 Shift+Space로 전환합니다.",
+                "소리는 처음 연 창에서만 PC로 나옵니다. 은행 앱이나 유료 영상은 검은 화면으로 보일 수 있습니다.",
+                "샤오미 폰에서 마우스와 키보드가 안 되면 개발자 옵션의 'USB 디버깅(보안 설정)'도 켜 주세요.",
+            ],
+        );
+    }
+
+    fn guide_page(&mut self, ui: &mut Ui, ctx: &egui::Context, status: &Status) {
+        let g = guide::guide(status);
+        let done = if matches!(status, Status::Ready(_)) { STEPS.len() } else { g.step };
+        stepper(ui, done);
+        title(ui, &g.title);
+        lead(ui, &g.lead);
+        ui.add_space(8.0);
+        for (i, text) in g.todo.iter().enumerate() {
+            numbered(ui, i + 1, None, text);
+        }
+        match status {
+            Status::Ready(target) => {
+                ui.horizontal(|ui| {
+                    if primary(ui, "DeX 시작") {
+                        start_dex(ctx, &self.tools, &self.shared, target.clone());
+                    }
+                    if !target.wireless
+                        && ui.add_sized([180.0, 50.0], Button::new(RichText::new("무선으로 시작").size(17.0))).clicked()
+                    {
+                        let (usb, chosen) = (target.clone(), self.shared.clone());
+                        self.act(ctx, "무선으로 전환하고 있습니다…", move |t| {
+                            let wireless = t.go_wireless(&usb)?;
+                            t.start(&wireless, dex_screen(&chosen))
+                        });
+                    }
+                    self.apps_button(ui, 50.0);
+                });
+                self.resolution_picker(ui);
+                if !target.wireless {
+                    lead(ui, "무선으로 시작한 뒤에는 케이블을 뽑아도 됩니다. PC와 폰이 같은 공유기에 연결되어 있어야 합니다.\n개발자 옵션의 '무선 디버깅'도 켜 두면 다음부터는 케이블 없이 폰을 자동으로 찾습니다.");
+                }
+            }
+            Status::NoPermission => {
+                ui.add_space(6.0);
+                if primary(ui, platform::FIX_PERMISSION) {
+                    self.act(ctx, "진행 중입니다…", |_| platform::fix_permission());
+                }
+            }
+            _ => {}
+        }
+        ui.add_space(12.0);
+        tips(ui, g.tips);
+    }
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(FontId::new(25.0, bold())).color(ui.visuals().strong_text_color()));
+}
+
+fn lead(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(16.0));
+}
+
+fn primary(ui: &mut Ui, text: &str) -> bool {
+    let label = RichText::new(text).font(FontId::new(18.0, bold())).color(Color32::WHITE);
+    ui.add_sized([200.0, 50.0], Button::new(label).fill(ACCENT)).clicked()
+}
+
+/// 창 배치를 작은 그림으로 보여주는 버튼
+fn layout_button(ui: &mut Ui, name: &str, cells: &[Cell]) -> bool {
+    let response = ui.add_sized([58.0, 40.0], Button::new("")).on_hover_text(name);
+    let area = response.rect.shrink2(vec2(9.0, 7.0));
+    let unit = area.size() / 12.0;
+    let color = ui.style().interact(&response).text_color();
+    for &(x, y, w, h) in cells {
+        let min = area.min + vec2(x as f32, y as f32) * unit;
+        let cell = egui::Rect::from_min_size(min, vec2(w as f32, h as f32) * unit).shrink(1.0);
+        ui.painter().rect_filled(cell, 1.5, color);
+    }
+    response.clicked()
+}
+
+fn waiting(ui: &mut Ui, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(150.0);
+        ui.add(Spinner::new().size(38.0).color(ACCENT));
+        ui.add_space(10.0);
+        ui.label(RichText::new(text).size(18.0));
+    });
+}
+
+fn welcome(ui: &mut Ui) -> bool {
+    ui.add_space(6.0);
+    title(ui, "폰을 PC 화면에서 쓰세요");
+    lead(ui, "One UI 8 이상 갤럭시는 DeX를, 안드로이드 10 이상 폰은 앱을 하나씩 PC 창으로 띄웁니다. 처음 한 번만 아래 순서로 설정하면 됩니다.");
+    ui.add_space(10.0);
+    for (i, (head, body)) in WELCOME.iter().enumerate() {
+        numbered(ui, i + 1, Some(head), body);
+    }
+    ui.add_space(10.0);
+    let clicked = primary(ui, "시작하기");
+    ui.add_space(6.0);
+    tips(ui, &["USB 디버깅은 PC가 폰을 제어하도록 허용하는 기능입니다. 본인의 PC만 허용하고, 쓰지 않을 때는 꺼 두면 더 안전합니다."]);
+    clicked
+}
+
+fn numbered(ui: &mut Ui, n: usize, head: Option<&str>, body: &str) {
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 14.0, ACCENT);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, FontId::new(15.0, bold()), Color32::WHITE);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(3.0);
+            if let Some(head) = head {
+                ui.label(RichText::new(head).font(FontId::new(17.0, bold())).color(ui.visuals().strong_text_color()));
+            }
+            ui.label(RichText::new(body).size(16.0));
+        });
+    });
+}
+
+fn tips(ui: &mut Ui, tips: &[&str]) {
+    if tips.is_empty() {
+        return;
+    }
+    Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10).inner_margin(Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("도움말").font(FontId::new(14.0, bold())));
+        for tip in tips {
+            ui.label(RichText::new(*tip).size(14.5));
+        }
+    });
+}
+
+/// 알림 띠. 닫기를 누르면 true.
+fn banner(ui: &mut Ui, text: &str, error: bool) -> bool {
+    let color = if error { RED } else { GREEN };
+    let frame = Frame::new().fill(color).corner_radius(10).inner_margin(Margin::same(14));
+    let closed = frame
+        .show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let closed = ui.button("닫기").clicked();
+                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                    ui.style_mut().interaction.selectable_labels = true;
+                    ui.label(RichText::new(text).color(Color32::WHITE));
+                });
+                closed
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(10.0);
+    closed
+}
+
+/// 상단 진행 표시. `done`개까지 완료, 그다음이 현재 단계.
+fn stepper(ui: &mut Ui, done: usize) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+    let p = ui.painter();
+    let muted = ui.visuals().weak_text_color();
+    let cell = rect.width() / STEPS.len() as f32;
+    let y = rect.top() + 16.0;
+    let x = |i: usize| rect.left() + cell * (i as f32 + 0.5);
+    for i in 1..STEPS.len() {
+        let color = if i <= done { GREEN } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
+        p.hline(x(i - 1) + 20.0..=x(i) - 20.0, y, Stroke::new(2.0, color));
+    }
+    for (i, name) in STEPS.iter().enumerate() {
+        let c = pos2(x(i), y);
+        let current = i == done;
+        if i < done {
+            p.circle_filled(c, 13.0, GREEN);
+            let check = Stroke::new(2.5, Color32::WHITE);
+            p.line_segment([c + vec2(-5.0, 0.0), c + vec2(-1.5, 4.0)], check);
+            p.line_segment([c + vec2(-1.5, 4.0), c + vec2(5.5, -4.0)], check);
+        } else if current {
+            p.circle_filled(c, 13.0, ACCENT);
+            p.text(c, Align2::CENTER_CENTER, i + 1, FontId::new(14.0, bold()), Color32::WHITE);
+        } else {
+            p.circle_stroke(c, 12.0, Stroke::new(1.5, muted));
+            p.text(c, Align2::CENTER_CENTER, i + 1, FontId::new(14.0, bold()), muted);
+        }
+        let (font, color) = if current {
+            (FontId::new(14.5, bold()), ui.visuals().strong_text_color())
+        } else {
+            (FontId::proportional(14.5), muted)
+        };
+        p.text(c + vec2(0.0, 20.0), Align2::CENTER_TOP, name, font, color);
+    }
+}
+
+/// 개발용: DROIDEX_DEMO=<상태>로 폰 없이 화면을 확인한다. 릴리스 빌드에는 포함되지 않는다.
+#[cfg(debug_assertions)]
+fn demo() -> Option<(Option<Status>, bool, Option<&'static str>)> {
+    let target = |wireless| Target { id: "demo".into(), model: "SM-F766N".into(), one_ui: 90000, sdk: 37, dex: true, wireless };
+    let status = match std::env::var("DROIDEX_DEMO").ok()?.as_str() {
+        "nophone" => Status::NoPhone,
+        "debug" => Status::DebuggingOff,
+        "perm" => Status::NoPermission,
+        "auth" => Status::Unauthorized,
+        "old" => Status::Unsupported { model: "SM-G950N".into(), sdk: 28 },
+        "running" => return Some((None, true, None)),
+        "welcome" => return None,
+        "busy" => return Some((None, false, Some("DeX를 시작하고 있습니다…"))),
+        "locked" => Status::Locked,
+        "android" => Status::Ready(Target { model: "Pixel 8".into(), one_ui: 0, dex: false, ..target(false) }),
+        _ => Status::Ready(target(false)),
+    };
+    Some((Some(status), false, None))
+}

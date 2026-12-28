@@ -1,0 +1,490 @@
+//! 내장된 scrcpy·adb를 풀어 DeX를 실행하고, 무선 연결과 앱 메뉴 등록을 처리한다.
+use crate::apps::{self, App};
+use crate::device::{self, Props, Status, Target};
+use crate::layout::{self, Cell};
+use crate::mdns;
+use crate::platform::{self, ADB, SCRCPY, data_dir, installed_path};
+use crate::screen::{self, Size};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// 이 버전(안드로이드 17)부터는 데스크톱 모드를 따로 요청해야 앱이 전체 화면이 아닌 창으로 열린다.
+const DESKTOP_MODE_SDK: u32 = 37;
+/// 이 버전(안드로이드 15)부터 폰의 실제 화면만 따로 끌 수 있다.
+const DISPLAY_POWER_SDK: u32 = 35;
+const ADB_PORT: u16 = 5555;
+/// 앱 창의 처음 크기와 배율. 폰 화면처럼 세로로 연다.
+const APP_SIZE: &str = "600x1000/200";
+
+/// scrcpy 버전을 올리면 이 값도 바꿔야 새 파일로 풀린다 (build.sh와 동일하게 유지).
+const BUNDLE_VERSION: &str = "scrcpy-5.2";
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// 마지막으로 성공한 무선 주소 (IP:포트)
+    pub wireless: Option<String>,
+    /// 이 PC에서 써 본 폰들의 일련번호. 같은 공유기에 있으면 케이블 없이 찾아 연결한다.
+    pub phones: Vec<String>,
+    /// DeX나 앱 창을 한 번이라도 띄웠는지. 그전에는 처음 사용 안내를 보여준다.
+    pub started_once: bool,
+    /// 앱을 열면 DeX를 바로 시작할지
+    pub auto_start: bool,
+    /// 직접 고른 DeX 해상도. 없으면 모니터에 맞춘다.
+    pub resolution: Option<Size>,
+    /// 모니터 해상도 그대로 전체 화면으로 띄운다. 켜면 resolution은 쓰지 않는다.
+    pub fullscreen: bool,
+}
+
+fn config_path() -> PathBuf {
+    platform::config_dir().join("config.json")
+}
+
+pub fn load_config() -> Config {
+    fs::read(config_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn update_config(change: impl FnOnce(&mut Config)) -> io::Result<()> {
+    let mut config = load_config();
+    change(&mut config);
+    let path = config_path();
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, serde_json::to_vec_pretty(&config)?)
+}
+
+/// 임시 이름으로 쓴 뒤 바꿔치기해서, 실행 중인 파일도 안전하게 교체한다.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    fs::write(&tmp, bytes)?;
+    platform::set_mode(&tmp, mode)?;
+    fs::rename(tmp, path)
+}
+
+pub struct Tools {
+    dir: PathBuf,
+    /// 이 앱에서 띄운 앱 창들 (패키지 이름별)
+    app_windows: Mutex<HashMap<String, Child>>,
+}
+
+impl Tools {
+    pub fn extract() -> io::Result<Self> {
+        let dir = data_dir().join(BUNDLE_VERSION);
+        fs::create_dir_all(&dir)?;
+        // 앱 창은 이름이 다른 사본으로 실행해 DeX 창과 구별한다.
+        let copy = platform::BUNDLE.into_iter().find(|f| f.0 == SCRCPY).map(|f| (platform::SCRCPY_APP, f.1, f.2));
+        for (name, mode, bytes) in platform::BUNDLE.into_iter().chain(copy) {
+            let path = dir.join(name);
+            if fs::metadata(&path).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+                write_atomic(&path, bytes, mode)?;
+            }
+        }
+        // 실행 중인 프로세스의 경로와 비교하는 데 쓴다. 윈도우에서는 canonicalize가 \\?\ 형식으로 바꿔 버린다.
+        let dir = if cfg!(windows) { dir } else { dir.canonicalize()? };
+        Ok(Self { dir, app_windows: Mutex::default() })
+    }
+
+    fn adb(&self, args: &[&str]) -> Result<String, String> {
+        run(Command::new(self.dir.join(ADB)).args(args), Duration::from_secs(10))
+    }
+
+    /// 현재 폰 상태를 확인한다. 케이블이 없으면 전에 쓰던 폰에 무선으로 연결해 본다.
+    pub fn status(&self, cache: &mut HashMap<String, Props>) -> Status {
+        let usb = platform::usb_phones();
+        let list = || self.adb(&["devices"]).map(|o| device::parse_adb_devices(&o)).unwrap_or_default();
+        let mut adb = list();
+        if usb.is_empty()
+            && let Some(addr) = load_config().wireless
+            && !adb.iter().any(|d| d.id == addr && d.state == device::AdbState::Device)
+            && reachable(&addr)
+        {
+            // 끊긴 연결이 목록에 남아 있으면 connect가 새로 붙지 않는다.
+            let _ = self.adb(&["disconnect", &addr]);
+            let _ = self.adb(&["connect", &addr]);
+            adb = list();
+        }
+        if usb.is_empty() && !adb.iter().any(|d| d.state == device::AdbState::Device) && self.connect_known_phone() {
+            adb = list();
+        }
+        cache.retain(|id, _| adb.iter().any(|d| d.id == *id));
+        for d in adb.iter().filter(|d| d.state == device::AdbState::Device) {
+            if cache.get(&d.id).is_none_or(|p| p.locked)
+                && let Some(p) = self.props(&d.id)
+            {
+                self.remember(&d.id);
+                cache.insert(d.id.clone(), p);
+            }
+        }
+        device::evaluate(&usb, &adb, cache)
+    }
+
+    /// 폰의 '무선 디버깅'이 켜져 있으면 공유기에서 찾아 연결한다.
+    /// USB로 이 PC를 허용한 폰은 따로 페어링하지 않아도 된다.
+    fn connect_known_phone(&self) -> bool {
+        let known = load_config().phones;
+        !known.is_empty()
+            && mdns::find_phones(&known)
+                .iter()
+                .any(|addr| self.adb(&["connect", &addr.to_string()]).is_ok_and(|o| o.contains("connected to")))
+    }
+
+    /// 다음에 케이블 없이 찾을 수 있게 폰의 일련번호를 저장한다.
+    fn remember(&self, id: &str) {
+        let serial = self.adb(&["-s", id, "shell", "getprop ro.serialno"]).unwrap_or_default().trim().to_owned();
+        if !serial.is_empty() && !load_config().phones.contains(&serial) {
+            let _ = update_config(|c| c.phones.push(serial));
+        }
+    }
+
+    fn props(&self, id: &str) -> Option<Props> {
+        let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.oneui; getprop ro.build.version.sdk; am get-started-user-state 0";
+        device::parse_props(&self.adb(&["-s", id, "shell", cmd]).ok()?)
+    }
+
+    /// DeX 창을 띄우고, 폰에 화면이 만들어질 때까지 기다린다.
+    pub fn start(&self, target: &Target, (size, fullscreen): (Size, bool)) -> Result<(), String> {
+        let mut args = screen::scrcpy_args(size);
+        args.extend(fullscreen.then(|| "--fullscreen".into()));
+        args.extend((target.sdk >= DESKTOP_MODE_SDK).then(|| "--vd-desktop-mode".into()));
+        args.push(format!("--window-title=DeX - {}", target.model));
+        let mut child = self.launch(SCRCPY, target, &args, &data_dir().join("scrcpy.log"))?;
+        std::thread::spawn(move || child.wait());
+        let _ = update_config(|c| c.started_once = true);
+        Ok(())
+    }
+
+    /// 앱 하나를 독립된 창으로 띄운다. 창 크기를 바꾸면 앱 화면도 따라 바뀐다.
+    pub fn open_app(&self, target: &Target, app: &App) -> Result<(), String> {
+        let mut windows = self.app_windows.lock().unwrap();
+        windows.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+        if windows.contains_key(&app.package) {
+            return Err(format!("'{}' 창이 이미 열려 있습니다.", app.name));
+        }
+        // 폰의 소리는 한 창으로만 보낼 수 있다.
+        let silent = self.running().is_some() || platform::find_process(&self.dir.join(platform::SCRCPY_APP)).is_some();
+        let mut args = vec![
+            format!("--new-display={APP_SIZE}"),
+            "--flex-display".into(),
+            "--no-vd-system-decorations".into(),
+            format!("--start-app={}", app.package),
+            format!("--window-title={}", app.name),
+        ];
+        args.extend(silent.then(|| "--no-audio".into()));
+        let logs = data_dir().join("apps");
+        fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+        let log = logs.join(format!("{}.log", app.package));
+        let child = self.launch(platform::SCRCPY_APP, target, &args, &log)?;
+        windows.insert(app.package.clone(), child);
+        if let Some((display, _)) = parse_display(&fs::read_to_string(log).unwrap_or_default()) {
+            self.fill_window(target, app, &display);
+        }
+        let _ = update_config(|c| c.started_once = true);
+        Ok(())
+    }
+
+    /// DeX에서 창으로 썼던 앱은 폰이 그 상태를 기억해 작은 창으로 뜬다. 그러면 그 작업을 비우고 화면을 꽉 채워 다시 연다.
+    fn fill_window(&self, target: &Target, app: &App, display: &str) {
+        for _ in 0..10 {
+            sleep(Duration::from_millis(300));
+            let Ok(activities) = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"]) else {
+                return;
+            };
+            if let Some(window) = layout::windows(&activities, display).first() {
+                if window.fullscreen.is_none() {
+                    let open = layout::set_mode(display, layout::FULLSCREEN, &app.package);
+                    let _ = self.adb(&["-s", &target.id, "shell", &format!("am stack remove {}; {open}", window.task)]);
+                }
+                return;
+            }
+        }
+    }
+
+    /// 폰에 설치된 앱 목록. 앱 이름을 하나씩 읽으므로 몇 초 걸린다.
+    pub fn list_apps(&self, target: &Target) -> Result<Vec<App>, String> {
+        let mut cmd = self.scrcpy(SCRCPY, target);
+        let apps = apps::parse(&run(cmd.arg("--list-apps"), Duration::from_secs(60))?);
+        if apps.is_empty() { Err("폰에서 앱 목록을 읽지 못했습니다. '새로고침'을 눌러 주세요.".into()) } else { Ok(apps) }
+    }
+
+    fn scrcpy(&self, exe: &str, target: &Target) -> Command {
+        let mut cmd = Command::new(self.dir.join(exe));
+        cmd.args(["-s", &target.id])
+            .env("ADB", self.dir.join(ADB))
+            .env("SCRCPY_SERVER_PATH", self.dir.join("scrcpy-server"));
+        cmd
+    }
+
+    /// scrcpy 창을 띄우고, 폰에 화면이 만들어질 때까지 기다린다.
+    fn launch(&self, exe: &str, target: &Target, args: &[String], log_path: &Path) -> Result<Child, String> {
+        let err = |e: io::Error| format!("창을 실행하지 못했습니다: {e}");
+        let log = File::create(log_path).map_err(err)?;
+        let mut child = platform::detach(&mut self.scrcpy(exe, target))
+            .args(args)
+            // 폰에 실제 키보드처럼 연결한다. 기본 방식으로는 한글이 입력되지 않는다.
+            .arg("--keyboard=uhid")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(err)?)
+            .stderr(log)
+            .spawn()
+            .map_err(err)?;
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            sleep(Duration::from_millis(200));
+            let text = fs::read_to_string(log_path).unwrap_or_default();
+            if let Ok(Some(_)) = child.try_wait() {
+                return Err(format!("창이 바로 종료되었습니다.\n\n{}", tail(&text, 6)));
+            }
+            if text.contains("New display:") {
+                self.keep_windows_alive(target);
+                return Ok(child);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("폰이 응답하지 않습니다.\n\n{}", tail(&text, 6)));
+            }
+        }
+    }
+
+    /// 폰을 잠가도 창이 검게 꺼지지 않게 한다. 폰에서 한 번에 하나만 돌고, 이 앱을 닫아도 창이 남아 있으면 계속된다.
+    fn keep_windows_alive(&self, target: &Target) {
+        if target.sdk < DISPLAY_POWER_SDK {
+            return;
+        }
+        let child = platform::detach(&mut Command::new(self.dir.join(ADB)))
+            .args(["-s", &target.id, "shell", include_str!("awake.sh")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            std::thread::spawn(move || child.wait());
+        }
+    }
+
+    /// 이 앱이 띄운 DeX 창의 프로세스 번호
+    pub fn running(&self) -> Option<u32> {
+        platform::find_process(&self.dir.join(SCRCPY))
+    }
+
+    pub fn stop(&self) {
+        if let Some(pid) = self.running() {
+            platform::close_process(pid);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.running().is_some() && Instant::now() < deadline {
+                sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// 열린 채 닫히지 않는 최근 앱 화면을 닫는다. 가상 화면에서는 홈·뒤로 버튼이 듣지 않는다.
+    pub fn close_recents(&self, target: &Target) -> Result<(), String> {
+        let (display, _) = current_display()?;
+        let activities = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"])?;
+        if let Some(task) = recents_task(&activities, &display) {
+            self.adb(&["-s", &target.id, "shell", "am", "stack", "remove", task])?;
+        }
+        Ok(())
+    }
+
+    /// DeX에 열린 창들을 칸에 맞춰 배치한다. 칸보다 창이 많으면 오래된 창은 그대로 둔다.
+    pub fn arrange(&self, target: &Target, cells: &[Cell]) -> Result<(), String> {
+        let (display, size) = current_display()?;
+        let activities = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"])?;
+        let windows = layout::windows(&activities, &display);
+        if windows.is_empty() {
+            return Err("정렬할 창이 없습니다. DeX에서 앱을 먼저 열어 주세요.".into());
+        }
+        self.adb(&["-s", &target.id, "shell", &layout::commands(&windows, cells, &display, size)])?;
+        Ok(())
+    }
+
+    /// USB로 연결된 폰을 무선으로 전환하고 무선 대상을 돌려준다.
+    pub fn go_wireless(&self, usb: &Target) -> Result<Target, String> {
+        let addrs = self.adb(&["-s", &usb.id, "shell", "ip -4 -o addr"])?;
+        let ip = wifi_ip(&addrs).ok_or(
+            "폰이 Wi-Fi에 연결되어 있지 않습니다.\n폰의 Wi-Fi를 켜고 이 PC와 같은 공유기에 연결한 뒤 다시 눌러 주세요.",
+        )?;
+        let addr = format!("{ip}:{ADB_PORT}");
+        if !reachable(&addr) {
+            self.adb(&["-s", &usb.id, "tcpip", &ADB_PORT.to_string()])?;
+        }
+        // 폰의 adb가 다시 켜지고 인증이 끝날 때까지 몇 초 걸린다.
+        for _ in 0..12 {
+            if reachable(&addr) {
+                let _ = self.adb(&["connect", &addr]);
+                if self.adb(&["-s", &addr, "get-state"]).is_ok_and(|s| s.trim() == "device") {
+                    let _ = update_config(|c| c.wireless = Some(addr.clone()));
+                    return Ok(Target { id: addr, wireless: true, ..usb.clone() });
+                }
+            }
+            sleep(Duration::from_secs(1));
+        }
+        Err(format!(
+            "폰({ip})에 무선으로 연결하지 못했습니다.\nPC와 폰이 같은 공유기에 연결되어 있는지 확인해 주세요. 손님용(게스트) Wi-Fi에서는 연결되지 않을 수 있습니다."
+        ))
+    }
+}
+
+pub fn is_installed() -> bool {
+    std::env::current_exe().is_ok_and(|p| p == installed_path())
+        || same_as_running(&installed_path())
+}
+
+/// 새 버전을 받아 실행하면 내용이 달라 '앱 메뉴에 추가'가 다시 나타난다.
+fn same_as_running(path: &Path) -> bool {
+    let running = std::env::current_exe().and_then(fs::read);
+    matches!((running, fs::read(path)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// 실행 파일을 사용자 폴더에 복사하고 앱 메뉴에 등록한다.
+pub fn install_to_menu() -> Result<(), String> {
+    let install = || -> io::Result<()> {
+        let exe = installed_path();
+        fs::create_dir_all(exe.parent().unwrap())?;
+        write_atomic(&exe, &fs::read(std::env::current_exe()?)?, 0o755)?;
+        platform::add_shortcut(&exe)
+    };
+    install().map_err(|e| format!("{}에 추가하지 못했습니다. 열려 있는 다른 DroiDex 창을 닫고 다시 눌러 주세요.\n{e}", platform::MENU_NAME))
+}
+
+fn reachable(addr: &str) -> bool {
+    addr.parse::<SocketAddr>()
+        .is_ok_and(|a| TcpStream::connect_timeout(&a, Duration::from_millis(1200)).is_ok())
+}
+
+/// `ip -4 -o addr` 출력에서 Wi-Fi(wlan*) 주소를 찾는다.
+fn wifi_ip(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let mut words = line.split_whitespace().skip(1);
+        if !words.next()?.starts_with("wlan") || words.next()? != "inet" {
+            return None;
+        }
+        words.next()?.split('/').next()
+    })
+}
+
+/// 실행 중인 DeX 화면의 번호와 크기
+fn current_display() -> Result<(String, Size), String> {
+    let log = fs::read_to_string(data_dir().join("scrcpy.log")).unwrap_or_default();
+    parse_display(&log).ok_or_else(|| "DeX 화면을 찾지 못했습니다. DeX를 다시 시작해 주세요.".into())
+}
+
+/// scrcpy 기록의 `New display: 2560x1440/200 (id=61)`에서 화면 번호와 크기를 찾는다.
+fn parse_display(log: &str) -> Option<(String, Size)> {
+    let (size, rest) = log.split_once("New display: ")?.1.split_once('/')?;
+    let (w, h) = size.split_once('x')?;
+    let id = rest.split_once("(id=")?.1.split(')').next()?;
+    Some((id.into(), (w.parse().ok()?, h.parse().ok()?)))
+}
+
+/// `dumpsys activity activities`에서 해당 화면에 떠 있는 최근 앱 화면의 작업 번호를 찾는다.
+fn recents_task<'a>(dump: &'a str, display: &str) -> Option<&'a str> {
+    let header = format!("Display #{display} ");
+    dump.lines()
+        .skip_while(|l| !l.starts_with(&header))
+        .skip(1)
+        .take_while(|l| !l.starts_with("Display #"))
+        .find(|l| l.contains("* Task{") && l.contains(" type=recents "))?
+        .split_once('#')?
+        .1
+        .split(' ')
+        .next()
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// 명령을 실행해 표준 출력을 돌려준다. 폰이 도중에 빠져도 멈추지 않도록 시간 제한을 둔다.
+fn run(cmd: &mut Command, timeout: Duration) -> Result<String, String> {
+    let mut child = platform::quiet(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let reader = |mut pipe: Box<dyn Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
+    };
+    let out = reader(Box::new(child.stdout.take().unwrap()));
+    let err = reader(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) => break s,
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("폰이 응답하지 않습니다. 케이블을 뽑았다가 다시 꽂아 주세요.".into());
+            }
+            None => sleep(Duration::from_millis(20)),
+        }
+    };
+    // adb 서버가 파이프를 물고 있을 수 있으므로 읽기도 오래 기다리지 않는다.
+    let read = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    if status.success() { Ok(read(out)) } else { Err(read(err).trim().to_owned()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_wifi_address() {
+        let out = "1: lo    inet 127.0.0.1/8 scope host lo\\ valid_lft forever\n\
+            20: rmnet1    inet 10.33.1.2/30 scope global rmnet1\n\
+            34: wlan0    inet 192.168.45.178/24 brd 192.168.45.255 scope global wlan0\n";
+        assert_eq!(wifi_ip(out), Some("192.168.45.178"));
+        assert_eq!(wifi_ip("1: lo    inet 127.0.0.1/8 scope host lo"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_times_out_and_reports_errors() {
+        let start = Instant::now();
+        assert!(run(Command::new("sleep").arg("5"), Duration::from_millis(200)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(run(Command::new("echo").arg("hi"), Duration::from_secs(5)).unwrap(), "hi\n");
+        assert_eq!(run(Command::new("sh").args(["-c", "echo no >&2; exit 1"]), Duration::from_secs(5)), Err("no".into()));
+    }
+
+    #[test]
+    fn finds_recents_only_on_dex_display() {
+        assert_eq!(parse_display("x\n[server] INFO: New display: 2560x1440/200 (id=61)\n"), Some(("61".into(), (2560, 1440))));
+        let dump = "Display #6 (activities from top to bottom):\n\
+            \x20 * Task{aa #11 type=recents A=10168:com.sec.android.app.launcher.task.recents U=0 visible=true}\n\
+            Display #61 (activities from top to bottom):\n\
+            \x20 * Task{bb #22 type=standard A=1:com.sec.android.app.popupcalculator U=0}\n\
+            \x20 * Task{cc #33 type=recents A=10168:com.sec.android.app.launcher.task.recents U=0 visible=true}\n\
+            Display #0 (activities from top to bottom):\n";
+        assert_eq!(recents_task(dump, "61"), Some("33"));
+        assert_eq!(recents_task(dump, "0"), None);
+    }
+
+    #[test]
+    fn tail_keeps_last_lines() {
+        assert_eq!(tail("a\n\nb\nc\n", 2), "b\nc");
+    }
+}

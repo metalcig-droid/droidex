@@ -1,0 +1,31 @@
+[package]
+name = "droidex"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+if-addrs = "0.16"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11"] }
+libc = "0.2.192"
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
+
+# OpenGL이 없는 윈도우(가상 머신, 원격 데스크톱)에서도 뜨도록 Direct3D로 그린다.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+strip = true
+lto = "thin"
