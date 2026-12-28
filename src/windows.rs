@@ -113,7 +113,7 @@ pub fn find_process(exe: &Path) -> Option<u32> {
         while more != 0 && found.is_none() {
             let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
             if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name)
-                && process_path(entry.th32ProcessID).is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(exe))
+                && is_process(entry.th32ProcessID, exe)
             {
                 found = Some(entry.th32ProcessID);
             }
@@ -122,6 +122,11 @@ pub fn find_process(exe: &Path) -> Option<u32> {
         CloseHandle(snapshot);
         found
     }
+}
+
+/// 이 번호의 프로세스가 아직 이 실행 파일인지
+pub fn is_process(pid: u32, exe: &Path) -> bool {
+    unsafe { process_path(pid) }.is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(exe))
 }
 
 unsafe fn process_path(pid: u32) -> Option<PathBuf> {
@@ -303,6 +308,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert_eq!(find_process(&exe), Some(std::process::id()));
         assert_eq!(find_process(&exe.with_file_name("none.exe")), None);
+        assert!(is_process(std::process::id(), &exe));
         usb_nodes();
     }
 }

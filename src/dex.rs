@@ -37,6 +37,10 @@ pub struct Config {
     pub started_once: bool,
     /// 앱을 열면 DeX를 바로 시작할지
     pub auto_start: bool,
+    /// PC에 창이 떠 있는 동안 폰이 저절로 잠기지 않게 한다.
+    pub keep_unlocked: bool,
+    /// 소리를 PC로 가져오지 않고 폰에서 나오게 한다.
+    pub phone_audio: bool,
     /// 직접 고른 DeX 해상도. 없으면 모니터에 맞춘다.
     pub resolution: Option<Size>,
     /// 모니터 해상도 그대로 전체 화면으로 띄운다. 켜면 resolution은 쓰지 않는다.
@@ -76,8 +80,10 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 
 pub struct Tools {
     dir: PathBuf,
-    /// 이 앱에서 띄운 앱 창들 (패키지 이름별)
+    /// 이 앱에서 띄운 앱 창들 (폰과 패키지 이름별)
     app_windows: Mutex<HashMap<String, Child>>,
+    /// 무선으로 폰을 마지막으로 찾아본 때
+    last_search: Mutex<Option<Instant>>,
 }
 
 impl Tools {
@@ -94,15 +100,15 @@ impl Tools {
         }
         // 실행 중인 프로세스의 경로와 비교하는 데 쓴다. 윈도우에서는 canonicalize가 \\?\ 형식으로 바꿔 버린다.
         let dir = if cfg!(windows) { dir } else { dir.canonicalize()? };
-        Ok(Self { dir, app_windows: Mutex::default() })
+        Ok(Self { dir, app_windows: Mutex::default(), last_search: Mutex::default() })
     }
 
     fn adb(&self, args: &[&str]) -> Result<String, String> {
         run(Command::new(self.dir.join(ADB)).args(args), Duration::from_secs(10))
     }
 
-    /// 현재 폰 상태를 확인한다. 케이블이 없으면 전에 쓰던 폰에 무선으로 연결해 본다.
-    pub fn status(&self, cache: &mut HashMap<String, Props>) -> Status {
+    /// 현재 폰 상태, 바로 쓸 수 있는 폰들, 새로 꽂은 폰의 문제를 확인한다. 케이블이 없으면 전에 쓰던 폰에 무선으로 연결해 본다.
+    pub fn status(&self, cache: &mut HashMap<String, Props>) -> (Status, Vec<Target>, Option<Status>) {
         let usb = platform::usb_phones();
         let list = || self.adb(&["devices"]).map(|o| device::parse_adb_devices(&o)).unwrap_or_default();
         let mut adb = list();
@@ -116,50 +122,62 @@ impl Tools {
             let _ = self.adb(&["connect", &addr]);
             adb = list();
         }
-        if usb.is_empty() && !adb.iter().any(|d| d.state == device::AdbState::Device) && self.connect_known_phone() {
-            adb = list();
-        }
         cache.retain(|id, _| adb.iter().any(|d| d.id == *id));
+        // 연결된 폰이 있으면 나머지 폰은 가끔만 찾는다.
+        let search = if adb.iter().any(|d| d.state == device::AdbState::Device) {
+            self.last_search.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(15))
+        } else {
+            usb.is_empty()
+        };
+        // 연결된 폰의 일련번호를 아직 모르면 다음 차례에 찾는다.
+        if search && adb.iter().all(|d| d.state != device::AdbState::Device || cache.contains_key(&d.id)) {
+            *self.last_search.lock().unwrap() = Some(Instant::now());
+            if self.connect_known_phones(cache) {
+                adb = list();
+            }
+        }
         for d in adb.iter().filter(|d| d.state == device::AdbState::Device) {
             if cache.get(&d.id).is_none_or(|p| p.locked)
                 && let Some(p) = self.props(&d.id)
             {
-                self.remember(&d.id);
+                self.remember(&p.serial);
                 cache.insert(d.id.clone(), p);
             }
         }
-        device::evaluate(&usb, &adb, cache)
+        (device::evaluate(&usb, &adb, cache), device::ready(&usb, &adb, cache), device::new_phone_problem(&usb, &adb, cache))
     }
 
-    /// 폰의 '무선 디버깅'이 켜져 있으면 공유기에서 찾아 연결한다.
+    /// 써 본 폰 중 연결되지 않은 폰의 '무선 디버깅'이 켜져 있으면 공유기에서 찾아 연결한다.
     /// USB로 이 PC를 허용한 폰은 따로 페어링하지 않아도 된다.
-    fn connect_known_phone(&self) -> bool {
-        let known = load_config().phones;
-        !known.is_empty()
-            && mdns::find_phones(&known)
-                .iter()
-                .any(|addr| self.adb(&["connect", &addr.to_string()]).is_ok_and(|o| o.contains("connected to")))
+    fn connect_known_phones(&self, cache: &HashMap<String, Props>) -> bool {
+        let mut missing = load_config().phones;
+        missing.retain(|serial| !cache.values().any(|p| p.serial == *serial));
+        let found = if missing.is_empty() { vec![] } else { mdns::find_phones(&missing) };
+        let connect = |addr: &SocketAddr| self.adb(&["connect", &addr.to_string()]).is_ok_and(|o| o.contains("connected to"));
+        found.iter().filter(|addr| connect(addr)).count() > 0
     }
 
     /// 다음에 케이블 없이 찾을 수 있게 폰의 일련번호를 저장한다.
-    fn remember(&self, id: &str) {
-        let serial = self.adb(&["-s", id, "shell", "getprop ro.serialno"]).unwrap_or_default().trim().to_owned();
-        if !serial.is_empty() && !load_config().phones.contains(&serial) {
-            let _ = update_config(|c| c.phones.push(serial));
+    fn remember(&self, serial: &str) {
+        if !serial.is_empty() && !load_config().phones.iter().any(|s| s == serial) {
+            let _ = update_config(|c| c.phones.push(serial.to_owned()));
         }
     }
 
     fn props(&self, id: &str) -> Option<Props> {
-        let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.oneui; getprop ro.build.version.sdk; am get-started-user-state 0";
+        let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.oneui; getprop ro.build.version.sdk; getprop ro.serialno; am get-started-user-state 0";
         device::parse_props(&self.adb(&["-s", id, "shell", cmd]).ok()?)
     }
 
-    /// DeX 창을 띄우고, 폰에 화면이 만들어질 때까지 기다린다.
+    /// DeX 창을 띄우고(다른 폰의 DeX가 떠 있으면 끝내고), 폰에 화면이 만들어질 때까지 기다린다.
     pub fn start(&self, target: &Target, (size, fullscreen): (Size, bool)) -> Result<(), String> {
         let mut args = screen::scrcpy_args(size);
         args.extend(fullscreen.then(|| "--fullscreen".into()));
         args.extend((target.sdk >= DESKTOP_MODE_SDK).then(|| "--vd-desktop-mode".into()));
+        args.extend(load_config().phone_audio.then(|| "--no-audio".into()));
         args.push(format!("--window-title=DeX - {}", target.model));
+        self.stop();
+        let _ = fs::write(dex_record(), format!("{}\n{}", target.serial, target.model));
         let mut child = self.launch(SCRCPY, target, &args, &data_dir().join("scrcpy.log"))?;
         std::thread::spawn(move || child.wait());
         let _ = update_config(|c| c.started_once = true);
@@ -170,17 +188,20 @@ impl Tools {
     pub fn open_app(&self, target: &Target, app: &App) -> Result<(), String> {
         let mut windows = self.app_windows.lock().unwrap();
         windows.retain(|_, child| matches!(child.try_wait(), Ok(None)));
-        let key = if app.user == 0 { app.package.clone() } else { format!("{}.{}", app.package, app.user) };
+        let key = format!("{}.{}.{}", target.serial, app.package, app.user);
+        let title = format!("{} - {}", app.name, target.model);
         if windows.contains_key(&key) {
             return Err(format!("'{}' 창이 이미 열려 있습니다.", app.name));
         }
-        // 폰의 소리는 한 창으로만 보낼 수 있다.
-        let silent = self.running().is_some() || platform::find_process(&self.dir.join(platform::SCRCPY_APP)).is_some();
+        // 폰의 소리는 폰마다 한 창으로만 보낼 수 있다.
+        let silent = load_config().phone_audio
+            || self.dex_phone().is_some_and(|(serial, _)| serial == target.serial)
+            || self.sound_window(target).is_some();
         let mut args = vec![
             format!("--new-display={APP_SIZE}"),
             "--flex-display".into(),
             "--no-vd-system-decorations".into(),
-            format!("--window-title={}", app.name),
+            format!("--window-title={title}"),
         ];
         args.extend(silent.then(|| "--no-audio".into()));
         // scrcpy는 듀얼 앱을 열 수 없으므로 빈 화면을 만든 뒤 직접 연다.
@@ -189,6 +210,9 @@ impl Tools {
         fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
         let log = logs.join(format!("{key}.log"));
         let child = self.launch(platform::SCRCPY_APP, target, &args, &log)?;
+        if !silent {
+            let _ = fs::write(sound_record(target), format!("{}\n{title}", child.id()));
+        }
         windows.insert(key, child);
         if let Some((display, _)) = parse_display(&fs::read_to_string(log).unwrap_or_default()) {
             if app.user != 0 {
@@ -199,6 +223,13 @@ impl Tools {
         }
         let _ = update_config(|c| c.started_once = true);
         Ok(())
+    }
+
+    /// 폰의 소리를 PC로 가져오고 있는 앱 창의 이름. 이 앱을 껐다 켜도 알 수 있게 파일에 적어 둔 것을 읽는다.
+    pub fn sound_window(&self, target: &Target) -> Option<String> {
+        let record = fs::read_to_string(sound_record(target)).ok()?;
+        let (pid, name) = record.split_once('\n')?;
+        platform::is_process(pid.parse().ok()?, &self.dir.join(platform::SCRCPY_APP)).then(|| name.to_owned())
     }
 
     /// DeX에서 창으로 썼던 앱은 폰이 그 상태를 기억해 작은 창으로 뜬다. 그러면 그 작업을 비우고 화면을 꽉 채워 다시 연다.
@@ -277,6 +308,7 @@ impl Tools {
         if target.sdk < DISPLAY_POWER_SDK {
             return;
         }
+        let _ = self.set_keep_unlocked(target, load_config().keep_unlocked);
         let child = platform::detach(&mut Command::new(self.dir.join(ADB)))
             .args(["-s", &target.id, "shell", include_str!("awake.sh")])
             .stdin(Stdio::null())
@@ -288,9 +320,27 @@ impl Tools {
         }
     }
 
+    /// 폰의 awake.sh가 읽는 표시 파일을 만들거나 지운다. 창이 떠 있는 중에도 바로 적용된다.
+    pub fn set_keep_unlocked(&self, target: &Target, on: bool) -> Result<(), String> {
+        let cmd = if on { "touch" } else { "rm -f" };
+        self.adb(&["-s", &target.id, "shell", cmd, "/data/local/tmp/droidex-keep"]).map(|_| ())
+    }
+
+    /// 폰이 잠겨 있는지. 잠긴 동안 폰은 DeX의 작업 표시줄을 숨긴다.
+    pub fn phone_locked(&self, target: &Target) -> bool {
+        self.adb(&["-s", &target.id, "shell", "dumpsys trust | grep -m 1 deviceLocked="]).is_ok_and(|out| out.contains("deviceLocked=1"))
+    }
+
     /// 이 앱이 띄운 DeX 창의 프로세스 번호
     pub fn running(&self) -> Option<u32> {
         platform::find_process(&self.dir.join(SCRCPY))
+    }
+
+    /// DeX가 떠 있으면 그 폰의 일련번호와 모델
+    pub fn dex_phone(&self) -> Option<(String, String)> {
+        self.running()?;
+        let record = fs::read_to_string(dex_record()).ok()?;
+        record.split_once('\n').map(|(serial, model)| (serial.to_owned(), model.to_owned()))
     }
 
     pub fn stop(&self) {
@@ -350,6 +400,16 @@ impl Tools {
             "폰({ip})에 무선으로 연결하지 못했습니다.\nPC와 폰이 같은 공유기에 연결되어 있는지 확인해 주세요. 손님용(게스트) Wi-Fi에서는 연결되지 않을 수 있습니다."
         ))
     }
+}
+
+/// 소리를 가져오는 앱 창의 프로세스 번호와 이름을 적어 두는 파일. 소리는 폰마다 한 창만 가져오므로 폰마다 하나면 된다.
+fn sound_record(target: &Target) -> PathBuf {
+    data_dir().join("apps").join(format!("{}.sound", target.serial))
+}
+
+/// DeX를 띄운 폰의 일련번호와 모델을 적어 두는 파일
+fn dex_record() -> PathBuf {
+    data_dir().join("dex.txt")
 }
 
 pub fn is_installed() -> bool {

@@ -1,19 +1,45 @@
 # 폰에서 실행된다. 폰이 잠들면 PC의 창도 검게 꺼지므로, 잠금은 그대로 둔 채 폰을 깨우고 폰의 실제 화면만 끈다.
+# droidex-keep 파일이 있으면(자동 잠금 막기) 시간이 지나 잠들기 직전에 잠그지 않고 폰의 실제 화면만 끈다.
 # PC의 창이 모두 닫히면 끝나고, 폰은 원래대로 잠든다.
 pid=/data/local/tmp/droidex-awake.pid
+keep=/data/local/tmp/droidex-keep
 grep -qs droidex-awake /proc/$(cat $pid 2>/dev/null)/cmdline && exit
 echo $$ > $pid
+locked() { dumpsys trust | grep -m 1 deviceLocked= | grep -q deviceLocked=1; }
+# 폰의 실제 화면을 끈 이유: lock(잠긴 폰을 깨움), keep(자동 잠금을 막음). 켜져 있으면 비어 있다.
 dark=
 while sleep 1; pgrep -f '[s]crcpy.Server' > /dev/null; do
-    case $(dumpsys power | grep -m 1 mWakefulness=) in
-        *Awake*)
-            [ $dark ] || continue
-            if dumpsys trust | grep -m 1 deviceLocked= | grep -q deviceLocked=1; then
-                # 잠금 화면은 몇 초 만에 꺼지므로 폰 자체 화면(0번)에 Shift 키를 보내 막는다. PC 창의 입력에는 섞이지 않는다.
-                input -d 0 keyevent SHIFT_LEFT
-            else
-                cmd display power-reset 0
+    power=$(dumpsys power | grep -E 'mWakefulness=|mWakeLockSummary=|userActivitySummary=')
+    case $power in
+        *mWakefulness=Awake*)
+            if [ "$dark" = lock ]; then
+                if locked; then
+                    # 잠금 화면은 몇 초 만에 꺼지므로 폰 자체 화면(0번)에 Shift 키를 보내 막는다. PC 창의 입력에는 섞이지 않는다.
+                    input -d 0 keyevent SHIFT_LEFT
+                else
+                    cmd display power-reset 0
+                    dark=
+                fi
+            elif [ ! -e $keep ]; then
+                [ $dark ] && cmd display power-reset 0
                 dark=
+            else
+                case $power in
+                    # 0x2: 곧 잠들려고 화면을 어둡게 한 상태
+                    *userActivitySummary=0x2*)
+                        locked && continue
+                        input -d 0 keyevent SHIFT_LEFT
+                        # 어두워질 때 폰이 꺼 둔 화면을 다시 켜므로 그때마다 끈다.
+                        # 영상 재생처럼 앱이 화면을 켜 두고 있으면(0x2) 끄지 않는다.
+                        awake=$(echo "$power" | sed -n 's/.*mWakeLockSummary=\(0x[0-9a-f]*\).*/\1/p' | head -n 1)
+                        if [ $((${awake:-0} & 2)) = 0 ]; then
+                            # 화면이 다시 밝아지는 도중에 끄면 무시된다.
+                            sleep 1
+                            cmd display power-off 0
+                            dark=keep
+                        fi
+                        ;;
+                esac
             fi
             ;;
         *)
@@ -24,8 +50,10 @@ while sleep 1; pgrep -f '[s]crcpy.Server' > /dev/null; do
             else
                 sleep 1
                 cmd display power-off 0
-                dark=1
+                dark=lock
             fi
             ;;
     esac
 done
+# 잠기지 않은 채 화면만 꺼 둔 폰을 그대로 두지 않고 바로 재운다.
+[ "$dark" = keep ] && input keyevent SLEEP

@@ -67,6 +67,11 @@ pub fn find_process(exe: &Path) -> Option<u32> {
     })
 }
 
+/// 이 번호의 프로세스가 아직 이 실행 파일인지
+pub fn is_process(pid: u32, exe: &Path) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p == exe)
+}
+
 pub fn close_process(pid: u32) {
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
 }

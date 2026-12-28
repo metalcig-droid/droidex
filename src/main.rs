@@ -42,7 +42,7 @@ fn run() -> Result<(), String> {
             .with_app_id("droidex")
             .with_icon(icon)
             .with_inner_size([760.0, 640.0])
-            .with_min_inner_size([560.0, 480.0]),
+            .with_min_inner_size([360.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native("DroiDex", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, tools)))))
@@ -55,7 +55,7 @@ fn check() {
     println!("없는 라이브러리: {}", if missing.is_empty() { "없음".into() } else { missing.join(", ") });
     match dex::Tools::extract() {
         Ok(tools) => {
-            println!("폰 상태: {:?}", tools.status(&mut HashMap::new()));
+            println!("폰 상태: {:?}", tools.status(&mut HashMap::new()).0);
             println!("DeX 실행 중: {}", if tools.running().is_some() { "예" } else { "아니요" });
         }
         Err(e) => println!("내장 파일 준비 실패: {e}"),
