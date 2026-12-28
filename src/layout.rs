@@ -22,18 +22,18 @@ const TASKBAR: u32 = 56;
 #[derive(Debug, PartialEq)]
 pub struct Window<'a> {
     pub task: &'a str,
-    /// 전체 화면으로 떠 있으면 그 앱의 패키지. 창이면 None.
-    pub fullscreen: Option<&'a str>,
+    /// 전체 화면으로 떠 있으면 그 앱의 사용자 번호와 패키지. 창이면 None.
+    pub fullscreen: Option<(&'a str, &'a str)>,
 }
 
 pub const FULLSCREEN: u32 = 1;
 const FREEFORM: u32 = 5;
 
 /// 앱을 전체 화면이나 창으로 여는 폰 명령. 실행 중인 앱은 종료되지 않고 창으로 바뀌지만, 전체 화면으로는 바뀌지 않는다.
-pub fn set_mode(display: &str, mode: u32, package: &str) -> String {
+pub fn set_mode(display: &str, mode: u32, user: &str, package: &str) -> String {
     format!(
-        "am start --display {display} --windowingMode {mode} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
-         -n $(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {package} | tail -n 1)"
+        "am start --user {user} --display {display} --windowingMode {mode} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+         -n $(cmd package resolve-activity --brief --user {user} -c android.intent.category.LAUNCHER {package} | tail -n 1)"
     )
 }
 
@@ -42,8 +42,8 @@ pub fn commands(windows: &[Window], cells: &[Cell], display: &str, (w, h): Size)
     let h = h - TASKBAR;
     let used = || windows.iter().zip(cells);
     // 창으로 바꾼 앱은 맨 앞으로 나오므로, 뒤에 있는 앱부터 바꿔 순서를 유지한다.
-    let to_window = used().collect::<Vec<_>>().into_iter().rev().filter_map(|(window, _)| window.fullscreen).map(|package| {
-        set_mode(display, FREEFORM, package)
+    let to_window = used().collect::<Vec<_>>().into_iter().rev().filter_map(|(window, _)| window.fullscreen).map(|(user, package)| {
+        set_mode(display, FREEFORM, user, package)
     });
     let resize = used().map(|(window, &(x, y, cw, ch))| {
         let (left, top, right, bottom) = (w * x / 12, h * y / 12, w * (x + cw) / 12, h * (y + ch) / 12);
@@ -66,18 +66,19 @@ pub fn windows<'a>(dump: &'a str, display: &str) -> Vec<Window<'a>> {
             in_app = line.contains(" type=standard ");
             if in_app {
                 // 패키지는 아래의 Hist 줄에서 채운다.
-                let fullscreen = (!line.contains(" mode=freeform ")).then_some("");
+                let fullscreen = (!line.contains(" mode=freeform ")).then_some(("", ""));
                 apps.extend(task(line).map(|task| Window { task, fullscreen }));
             }
         } else if in_desk && line.starts_with("    * Task{") {
             desk.extend(task(line).map(|task| Window { task, fullscreen: None }));
         } else if in_app
             && line.trim_start().starts_with("* Hist ")
-            && let Some(Window { fullscreen: Some(package), .. }) = apps.last_mut()
-            && let Some(name) = line.split_once(" u0 ").and_then(|(_, rest)| rest.split('/').next())
+            && let Some(Window { fullscreen: Some(app), .. }) = apps.last_mut()
+            && let Some((user, rest)) = line.split_once(" u").and_then(|(_, rest)| rest.split_once(' '))
+            && let Some((package, _)) = rest.split_once('/')
         {
             // 마지막(#0) 줄이 그 작업을 시작한 앱이다.
-            *package = name;
+            *app = (user, package);
         }
     }
     if has_desk { desk } else { apps }
@@ -118,10 +119,10 @@ mod tests {
         let open = windows(dump, "14");
         assert_eq!(
             open,
-            [Window { task: "59", fullscreen: None }, Window { task: "43", fullscreen: Some("com.android.settings") }]
+            [Window { task: "59", fullscreen: None }, Window { task: "43", fullscreen: Some(("0", "com.android.settings")) }]
         );
         let script = commands(&open, LAYOUTS[0].1, "14", (1920, 1080));
-        assert!(script.starts_with("am start --display 14 --windowingMode 5 "));
+        assert!(script.starts_with("am start --user 0 --display 14 --windowingMode 5 "));
         assert!(script.contains(" com.android.settings | tail"));
         assert!(script.ends_with("; am task resize 59 0 0 960 1024; am task resize 43 960 0 1920 1024"));
     }

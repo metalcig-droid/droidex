@@ -170,7 +170,8 @@ impl Tools {
     pub fn open_app(&self, target: &Target, app: &App) -> Result<(), String> {
         let mut windows = self.app_windows.lock().unwrap();
         windows.retain(|_, child| matches!(child.try_wait(), Ok(None)));
-        if windows.contains_key(&app.package) {
+        let key = if app.user == 0 { app.package.clone() } else { format!("{}.{}", app.package, app.user) };
+        if windows.contains_key(&key) {
             return Err(format!("'{}' 창이 이미 열려 있습니다.", app.name));
         }
         // 폰의 소리는 한 창으로만 보낼 수 있다.
@@ -179,16 +180,21 @@ impl Tools {
             format!("--new-display={APP_SIZE}"),
             "--flex-display".into(),
             "--no-vd-system-decorations".into(),
-            format!("--start-app={}", app.package),
             format!("--window-title={}", app.name),
         ];
         args.extend(silent.then(|| "--no-audio".into()));
+        // scrcpy는 듀얼 앱을 열 수 없으므로 빈 화면을 만든 뒤 직접 연다.
+        args.extend((app.user == 0).then(|| format!("--start-app={}", app.package)));
         let logs = data_dir().join("apps");
         fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
-        let log = logs.join(format!("{}.log", app.package));
+        let log = logs.join(format!("{key}.log"));
         let child = self.launch(platform::SCRCPY_APP, target, &args, &log)?;
-        windows.insert(app.package.clone(), child);
+        windows.insert(key, child);
         if let Some((display, _)) = parse_display(&fs::read_to_string(log).unwrap_or_default()) {
+            if app.user != 0 {
+                let open = layout::set_mode(&display, layout::FULLSCREEN, &app.user.to_string(), &app.package);
+                self.adb(&["-s", &target.id, "shell", &open])?;
+            }
             self.fill_window(target, app, &display);
         }
         let _ = update_config(|c| c.started_once = true);
@@ -204,7 +210,7 @@ impl Tools {
             };
             if let Some(window) = layout::windows(&activities, display).first() {
                 if window.fullscreen.is_none() {
-                    let open = layout::set_mode(display, layout::FULLSCREEN, &app.package);
+                    let open = layout::set_mode(display, layout::FULLSCREEN, &app.user.to_string(), &app.package);
                     let _ = self.adb(&["-s", &target.id, "shell", &format!("am stack remove {}; {open}", window.task)]);
                 }
                 return;
@@ -215,7 +221,13 @@ impl Tools {
     /// 폰에 설치된 앱 목록. 앱 이름을 하나씩 읽으므로 몇 초 걸린다.
     pub fn list_apps(&self, target: &Target) -> Result<Vec<App>, String> {
         let mut cmd = self.scrcpy(SCRCPY, target);
-        let apps = apps::parse(&run(cmd.arg("--list-apps"), Duration::from_secs(60))?);
+        let mut apps = apps::parse(&run(cmd.arg("--list-apps"), Duration::from_secs(60))?);
+        // 듀얼 앱이 없는 폰에서는 오류가 나거나 비어 있다.
+        let dual = format!(
+            "cmd package query-activities --brief --user {} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER",
+            apps::DUAL_USER
+        );
+        apps::add_dual(&mut apps, &self.adb(&["-s", &target.id, "shell", &dual]).unwrap_or_default());
         if apps.is_empty() { Err("폰에서 앱 목록을 읽지 못했습니다. '새로고침'을 눌러 주세요.".into()) } else { Ok(apps) }
     }
 

@@ -3,6 +3,21 @@
 pub struct App {
     pub name: String,
     pub package: String,
+    /// 앱이 설치된 폰 안의 사용자 번호. 듀얼 앱은 DUAL_USER.
+    pub user: u32,
+}
+
+/// 삼성 듀얼 앱(듀얼 메신저)이 설치되는 사용자 번호
+pub const DUAL_USER: u32 = 95;
+
+/// 듀얼 앱은 scrcpy의 목록에 없으므로, 폰에서 읽은 실행 화면 목록(`패키지/화면`)을 보고 원래 앱 바로 뒤에 넣는다.
+pub fn add_dual(apps: &mut Vec<App>, launchers: &str) {
+    for package in launchers.lines().filter_map(|l| l.trim().split_once('/')).map(|(package, _)| package) {
+        if let Some(i) = apps.iter().position(|a| a.package == package) {
+            let dual = App { name: format!("{} (듀얼)", apps[i].name), user: DUAL_USER, ..apps[i].clone() };
+            apps.insert(i + 1, dual);
+        }
+    }
 }
 
 /// `scrcpy --list-apps` 출력을 이름순 목록으로 바꾼다.
@@ -26,7 +41,7 @@ pub fn parse(output: &str) -> Vec<App> {
         } else {
             None
         };
-        apps.extend(app.map(|(name, package)| App { name: name.into(), package: package.into() }));
+        apps.extend(app.map(|(name, package)| App { name: name.into(), package: package.into(), user: 0 }));
     }
     apps.sort_by_cached_key(|a| a.name.to_lowercase());
     apps
@@ -55,5 +70,10 @@ mod tests {
             ]
         );
         assert!(parse("ERROR: x").is_empty());
+
+        let mut apps = parse(out);
+        add_dual(&mut apps, "2 activities found:\n  Activity #0:\n    com.kakao.talk/.activity.SplashActivity\n");
+        assert_eq!(apps.len(), 5);
+        assert_eq!((apps[4].name.as_str(), apps[4].package.as_str(), apps[4].user), ("카카오톡 (듀얼)", "com.kakao.talk", 95));
     }
 }
