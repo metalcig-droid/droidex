@@ -5,15 +5,27 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const SERVICE: &[u8] = b"\x10_adb-tls-connect\x04_tcp\x05local\0";
+const CONNECT: &[u8] = b"\x10_adb-tls-connect\x04_tcp\x05local\0";
+const PAIRING: &[u8] = b"\x10_adb-tls-pairing\x04_tcp\x05local\0";
 const PTR: u16 = 12;
 const SRV: u16 = 33;
 
 /// 일련번호가 `known`에 있는 폰들의 주소. 포트는 무선 디버깅이 켜질 때마다 바뀐다.
 pub fn find_phones(known: &[String]) -> Vec<SocketAddr> {
+    let names: Vec<String> = known.iter().map(|serial| format!("adb-{serial}-")).collect();
+    find(CONNECT, &names)
+}
+
+/// 우리 QR 코드를 찍고 페어링을 기다리는 폰의 주소
+pub fn find_pairing(name: &str) -> Vec<SocketAddr> {
+    find(PAIRING, &[name.to_owned()])
+}
+
+/// `service`를 알리는 폰 중 응답에 `names`의 하나가 들어 있는 폰들의 주소
+fn find(service: &[u8], names: &[String]) -> Vec<SocketAddr> {
     // 질문 1개, 유니캐스트 응답 요청(0x8000)
     let mut query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    query.extend(SERVICE);
+    query.extend(service);
     query.extend(PTR.to_be_bytes());
     query.extend([0x80, 1]);
 
@@ -38,7 +50,7 @@ pub fn find_phones(known: &[String]) -> Vec<SocketAddr> {
     while Instant::now() < deadline {
         for socket in &sockets {
             while let Ok((len, from)) = socket.recv_from(&mut buf) {
-                if let Some(port) = phone_port(&buf[..len], known) {
+                if let Some(port) = phone_port(&buf[..len], names) {
                     let addr = SocketAddr::new(from.ip(), port);
                     if !found.contains(&addr) {
                         found.push(addr);
@@ -51,13 +63,9 @@ pub fn find_phones(known: &[String]) -> Vec<SocketAddr> {
     found
 }
 
-/// 써 본 폰(`adb-일련번호-xxxxxx`)의 응답이면 접속할 포트를 돌려준다.
-fn phone_port(packet: &[u8], known: &[String]) -> Option<u16> {
-    let is_known = known.iter().any(|serial| {
-        let name = format!("adb-{serial}-");
-        packet.windows(name.len()).any(|w| w == name.as_bytes())
-    });
-    if !is_known {
+/// 찾는 이름(연결은 `adb-일련번호-xxxxxx`)의 응답이면 접속할 포트를 돌려준다.
+fn phone_port(packet: &[u8], names: &[String]) -> Option<u16> {
+    if !names.iter().any(|name| packet.windows(name.len()).any(|w| w == name.as_bytes())) {
         return None;
     }
     let u16_at = |i: usize| Some(u16::from_be_bytes(packet.get(i..i + 2)?.try_into().ok()?));
@@ -95,12 +103,12 @@ mod tests {
     fn reads_port_of_known_phone_only() {
         // SM-F766N의 실제 응답에서 앞부분의 구조를 따왔다: PTR, AAAA, SRV
         let mut packet = b"\0\0\x84\0\0\0\0\x01\0\0\0\x02".to_vec();
-        packet.extend(SERVICE);
+        packet.extend(CONNECT);
         packet.extend(b"\0\x0c\0\x01\0\0\x11\x94\0\x19\x16adb-R3CX00TESTK-Btl7eU\xc0\x0c");
         packet.extend(b"\x10Android_TEST0000\xc0\x22\0\x1c\x80\x01\0\0\0x\0\x10\xfe\x80\0\0\0\0\0\0\0\0\0\0\0\0\0\x01");
         packet.extend(b"\xc0\x33\0\x21\x80\x01\0\0\0x\0\x08\0\0\0\0\x99\x8d\xc0\x4c");
-        assert_eq!(phone_port(&packet, &["R3CX00TESTK".into()]), Some(39309));
-        assert_eq!(phone_port(&packet, &["R3CX00TEST".into()]), None);
-        assert_eq!(phone_port(&packet[..90], &["R3CX00TESTK".into()]), None);
+        assert_eq!(phone_port(&packet, &["adb-R3CX00TESTK-".into()]), Some(39309));
+        assert_eq!(phone_port(&packet, &["adb-R3CX00TEST-".into()]), None);
+        assert_eq!(phone_port(&packet[..90], &["adb-R3CX00TESTK-".into()]), None);
     }
 }

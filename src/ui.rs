@@ -2,6 +2,7 @@ use crate::apps::App as PhoneApp;
 use crate::device::{Status, Target};
 use crate::dex::{self, Tools};
 use crate::guide::{self, STEPS, WELCOME};
+use crate::pair::Pairing;
 use crate::platform::{self, MENU_NAME};
 use crate::layout::{Cell, LAYOUTS};
 use crate::screen::{self, Size};
@@ -10,6 +11,7 @@ use eframe::egui::{
     Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Spinner, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +63,8 @@ pub struct App {
     needs_restart: Vec<String>,
     /// 앱 목록 화면을 보고 있는지
     show_apps: bool,
+    /// 폰이 찍기를 기다리는 QR 코드와, 끝났거나 취소했는지
+    pairing: Option<(Arc<Pairing>, Arc<AtomicBool>)>,
     search: String,
 }
 
@@ -113,6 +117,7 @@ impl App {
             installed: dex::is_installed(),
             needs_restart: vec![],
             show_apps: false,
+            pairing: None,
             search: String::new(),
         };
         #[cfg(debug_assertions)]
@@ -254,6 +259,12 @@ fn monitor_size(ctx: &egui::Context) -> Option<Size> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        match ctx.cumulative_frame_nr() {
+            0..5 => ctx.request_repaint(),
+            5 => platform::window_works(),
+            _ => {}
+        }
         let monitor = monitor_size(&ctx);
         let (status, running, busy, message) = {
             let mut s = self.shared.lock().unwrap();
@@ -290,6 +301,9 @@ impl eframe::App for App {
                 if !self.welcome && ui.button("처음 사용 안내").clicked() {
                     self.welcome = true;
                 }
+                if !self.welcome && self.pairing.is_none() && busy.is_none() && ui.button("케이블 없이 연결").clicked() {
+                    self.start_pairing(&ctx);
+                }
                 if !self.installed
                     && ui.button(format!("{MENU_NAME}에 추가")).on_hover_text("다음부터 앱 목록에서 'DroiDex'를 찾아 실행합니다").clicked()
                 {
@@ -311,7 +325,8 @@ impl eframe::App for App {
                 {
                     self.shared.lock().unwrap().message = None;
                 }
-                if !self.welcome && busy.is_none() {
+                self.pairing.take_if(|(_, done)| done.load(Ordering::Relaxed));
+                if !self.welcome && busy.is_none() && self.pairing.is_none() {
                     self.phone_picker(ui);
                     self.new_phone_notice(ui, &ctx);
                 }
@@ -321,6 +336,8 @@ impl eframe::App for App {
                     }
                 } else if let Some(text) = busy {
                     waiting(ui, text);
+                } else if let Some((pairing, done)) = &self.pairing {
+                    pairing_page(ui, pairing, done);
                 } else if let Some(Status::Ready(target)) = &status
                     && (self.show_apps || !target.dex)
                 {
@@ -338,6 +355,39 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// QR 코드를 만들어 보여주고, 폰이 찍으면 연결해서 그 폰을 고른다.
+    fn start_pairing(&mut self, ctx: &egui::Context) {
+        let pairing = match Pairing::new() {
+            Ok(pairing) => Arc::new(pairing),
+            Err(text) => {
+                self.shared.lock().unwrap().message = Some(Message { text, error: true });
+                return;
+            }
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        self.pairing = Some((pairing.clone(), done.clone()));
+        self.shared.lock().unwrap().message = None;
+        let (ctx, tools, shared) = (ctx.clone(), self.tools.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let result = loop {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(result) = tools.pair(&pairing) {
+                    break result;
+                }
+            };
+            let chosen = shared.clone();
+            act(&ctx, &tools, &shared, "폰과 연결하고 있습니다…", move |t| {
+                let serial = result?;
+                t.connect_paired(&serial)?;
+                chosen.lock().unwrap().chosen = Some(serial);
+                Ok(())
+            });
+            done.store(true, Ordering::Relaxed);
+        });
+    }
+
     fn running_page(&mut self, ui: &mut Ui, ctx: &egui::Context, target: &Target) {
         stepper(ui, STEPS.len());
         title(ui, "DeX가 실행 중입니다");
@@ -387,7 +437,7 @@ impl App {
             &[
                 "창 정렬은 최근에 쓴 창부터 왼쪽 위 칸에 놓습니다. 크게 볼 창을 먼저 클릭한 뒤 누르세요.",
                 "전체 화면은 왼쪽 Alt+F로 켜고 끕니다. 이 창으로 돌아오려면 Alt+Tab을 누르세요.",
-                "한글과 영문은 Shift+Space로 전환합니다. PC의 한/영 상태와는 별개입니다.",
+                "한글과 영문은 Shift+Space로 전환합니다. 윈도우에서는 한/영 키도 됩니다. PC의 한/영 상태와는 별개입니다.",
                 "최근 앱 화면(|||)이 열린 채 안 닫히면 위의 '최근 앱 화면 닫기'를 누르세요. 열린 앱은 종료되지 않습니다.",
                 "DeX 창을 닫으면 그 안에서 열어 둔 앱도 종료됩니다. 작업을 저장한 뒤 닫으세요.",
                 "무선이 끊기거나 버벅이면 해상도를 낮추거나, PC를 유선 랜에 연결하거나, USB로 사용해 보세요.",
@@ -573,7 +623,8 @@ impl App {
             ui,
             &[
                 "창 크기를 바꾸면 앱 화면도 맞춰 바뀝니다. 창을 닫으면 그 앱도 종료되니 작업을 저장한 뒤 닫으세요.",
-                "한글과 영문은 Shift+Space로 전환합니다.",
+                "한글과 영문은 Shift+Space로 전환합니다. 윈도우에서는 한/영 키도 됩니다.",
+                "엔터를 쳐도 메시지가 보내지지 않으면 그 앱의 설정을 확인하세요. 카카오톡은 설정 > 채팅의 'Enter 키로 메시지 전송'입니다.",
                 "소리 출력을 바꾸면 다음에 여는 창부터 적용됩니다. 컴퓨터로 고르면 폰마다 한 창에서만 소리가 나옵니다. 은행 앱이나 유료 영상은 검은 화면으로 보일 수 있습니다.",
                 "샤오미 폰에서 마우스와 키보드가 안 되면 개발자 옵션의 'USB 디버깅(보안 설정)'도 켜 주세요.",
             ],
@@ -616,6 +667,12 @@ impl App {
                     lead(ui, "무선으로 시작한 뒤에는 케이블을 뽑아도 됩니다. PC와 폰이 같은 공유기에 연결되어 있어야 합니다.\n개발자 옵션의 '무선 디버깅'도 켜 두면 다음부터는 케이블 없이 폰을 자동으로 찾습니다.");
                 }
             }
+            Status::NoPhone => {
+                ui.add_space(6.0);
+                if primary(ui, "케이블 없이 연결") {
+                    self.start_pairing(ctx);
+                }
+            }
             Status::NoPermission => {
                 ui.add_space(6.0);
                 if primary(ui, platform::FIX_PERMISSION) {
@@ -626,6 +683,65 @@ impl App {
         }
         ui.add_space(12.0);
         tips(ui, g.tips);
+    }
+}
+
+fn pairing_page(ui: &mut Ui, pairing: &Pairing, done: &AtomicBool) {
+    title(ui, "폰으로 QR 코드를 찍어 주세요");
+    lead(ui, "안드로이드 11 이상이면 케이블 없이 연결할 수 있습니다. 찍으면 자동으로 넘어갑니다.");
+    ui.add_space(4.0);
+    let steps = |ui: &mut Ui| {
+        let steps = [
+            "폰을 이 PC와 같은 공유기의 Wi-Fi에 연결합니다.",
+            "폰의 설정 > 개발자 옵션 > '무선 디버깅'을 켜고, 글자 부분을 눌러 들어갑니다.",
+            "'QR 코드로 기기 페어링'을 누르고 이 코드를 찍습니다.",
+        ];
+        for (i, text) in steps.iter().enumerate() {
+            numbered(ui, i + 1, None, text);
+        }
+        if ui.button("취소").clicked() {
+            done.store(true, Ordering::Relaxed);
+        }
+    };
+    // 좁은 창에서는 설명을 QR 코드 아래에 둔다.
+    if ui.available_width() < 560.0 {
+        qr_code(ui, pairing);
+        ui.add_space(8.0);
+        steps(ui);
+    } else {
+        ui.horizontal_top(|ui| {
+            qr_code(ui, pairing);
+            ui.vertical(steps);
+        });
+    }
+    ui.add_space(8.0);
+    tips(
+        ui,
+        &[
+            "개발자 옵션이 없으면: 설정 > 휴대전화 정보 > 소프트웨어 정보에서 '빌드번호'를 7번 누르세요.",
+            "무선 디버깅을 켤 수 없으면: 설정 > 보안 및 개인정보 보호 > '보안 위험 자동 차단'을 끄세요.",
+            "카메라 앱이 아니라 무선 디버깅 화면 안에서 찍어야 합니다.",
+            "찍어도 넘어가지 않으면 PC와 폰이 같은 공유기인지, 방화벽이 DroiDex를 막지 않는지 확인하세요. 손님용(게스트) Wi-Fi에서는 안 될 수 있습니다.",
+        ],
+    );
+}
+
+/// 어두운 화면에서도 찍히도록 흰 바탕에 여백을 두고 그린다.
+fn qr_code(ui: &mut Ui, pairing: &Pairing) {
+    const MARGIN: i32 = 4;
+    let size = pairing.qr.size();
+    let (rect, _) = ui.allocate_exact_size(vec2(250.0, 250.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, Color32::WHITE);
+    // 칸의 경계를 실제 픽셀에 맞춰 칸 사이에 줄이 생기지 않게 한다.
+    let scale = ui.pixels_per_point();
+    let edge = |start: f32, i: i32| ((start + rect.width() * (i + MARGIN) as f32 / (size + 2 * MARGIN) as f32) * scale).round() / scale;
+    for y in 0..size {
+        for x in (0..size).filter(|x| pairing.qr.get_module(*x, y)) {
+            let min = pos2(edge(rect.left(), x), edge(rect.top(), y));
+            let max = pos2(edge(rect.left(), x + 1), edge(rect.top(), y + 1));
+            p.rect_filled(egui::Rect::from_min_max(min, max), 0.0, Color32::BLACK);
+        }
     }
 }
 

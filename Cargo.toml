@@ -1,10 +1,12 @@
 [package]
 name = "droidex"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+getrandom = "0.4.4"
 if-addrs = "0.16"
+qrcodegen = "1.8.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 socket2 = "0.6"
@@ -21,7 +23,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

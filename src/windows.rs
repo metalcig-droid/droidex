@@ -7,14 +7,17 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ADB: &str = "adb.exe";
 pub const SCRCPY: &str = "scrcpy.exe";
@@ -65,6 +68,131 @@ pub fn missing_names() -> Vec<&'static str> {
 
 pub fn show_error(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("DroiDex").as_ptr(), MB_ICONERROR) };
+}
+
+pub const WINDOW_ARG: &str = "--window";
+pub const SCREEN_FAILED: i32 = 2;
+const RENDERER: &str = "WGPU_BACKEND";
+
+/// 창이 제대로 그려진 방식을 적어 두는 파일
+fn renderer_file() -> PathBuf {
+    data_dir().join("renderer")
+}
+
+/// 창을 띄운다. 오래된 그래픽 드라이버가 충돌하면 OpenGL로 다시 띄운다.
+pub fn launch() -> i32 {
+    std::thread::spawn(forward_hangul_key);
+    let code = open_window();
+    // 폰 창이 남아 있는 동안은 한/영 키를 계속 바꿔 준다.
+    while phone_window_open() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    code
+}
+
+fn open_window() -> i32 {
+    let file = renderer_file();
+    let mut renderers = ["vulkan,dx12,gl", "gl"];
+    if std::fs::read_to_string(&file).is_ok_and(|s| s == renderers[1]) {
+        renderers.reverse();
+    }
+    for renderer in renderers {
+        let _ = std::fs::remove_file(&file);
+        let child = std::env::current_exe().and_then(|exe| Command::new(exe).arg(WINDOW_ARG).env(RENDERER, renderer).status());
+        match child.map(|status| status.code()) {
+            // 1은 자식이 이미 오류를 알린 경우
+            Ok(Some(code @ (0 | 1))) => return code,
+            Ok(_) if file.exists() => {
+                show_error("DroiDex가 예기치 않게 종료됐습니다. 다시 실행해 주세요.");
+                return 1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                show_error(&format!("DroiDex를 실행하지 못했습니다: {e}"));
+                return 1;
+            }
+        }
+    }
+    show_error("화면을 열지 못했습니다. 그래픽 드라이버를 최신 버전으로 업데이트한 뒤 다시 실행해 주세요.");
+    1
+}
+
+/// scrcpy는 한/영 키를 폰에 보내지 않는다. 폰 창에서 누르면 폰의 한영 전환 키인 Shift+Space로 바꾼다.
+fn forward_hangul_key() {
+    unsafe {
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(std::ptr::null()), 0);
+        if hook.is_null() {
+            return;
+        }
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+    }
+}
+
+unsafe extern "system" fn on_key(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    const SPACE: u32 = 0x39;
+    const RIGHT_ALT: u32 = 0x38;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        let key = &*(data as *const KBDLLHOOKSTRUCT);
+        if code != HC_ACTION as i32
+            || key.vkCode != u32::from(VK_HANGUL)
+            || key.scanCode == SPACE
+            || key.flags & LLKHF_INJECTED != 0
+            || !is_phone_window(GetForegroundWindow())
+        {
+            return CallNextHookEx(null_mut(), code, message, data);
+        }
+        let down = matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // 오른쪽 Alt 자리의 키는 누르고 있으면 반복된다. 한/영 전용 키는 떼는 신호가 없을 수 있다.
+        let repeated = HELD.swap(down, Ordering::Relaxed) && key.scanCode == RIGHT_ALT;
+        if down && !repeated {
+            send_shift_space();
+        }
+    }
+    1
+}
+
+fn send_shift_space() {
+    let key = |scan, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: 0, wScan: scan, dwFlags: KEYEVENTF_SCANCODE | flags, time: 0, dwExtraInfo: 0 },
+        },
+    };
+    const SHIFT: u16 = 0x2A;
+    const SPACE: u16 = 0x39;
+    let keys = [key(SHIFT, 0), key(SPACE, 0), key(SPACE, KEYEVENTF_KEYUP), key(SHIFT, KEYEVENTF_KEYUP)];
+    unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+/// DroiDex가 띄운 폰 창인지
+fn is_phone_window(window: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    unsafe { process_path(pid) }.is_some_and(|p| {
+        p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(SCRCPY) || n.eq_ignore_ascii_case(SCRCPY_APP))
+            && lower(&p).starts_with(&lower(&data_dir()))
+    })
+}
+
+fn phone_window_open() -> bool {
+    unsafe extern "system" fn check(window: HWND, found: LPARAM) -> i32 {
+        if unsafe { IsWindowVisible(window) } != 0 && is_phone_window(window) {
+            unsafe { *(found as *mut bool) = true };
+            return 0;
+        }
+        1
+    }
+    let mut found = false;
+    unsafe { EnumWindows(Some(check), &raw mut found as LPARAM) };
+    found
+}
+
+/// 창이 몇 번 그려진 뒤 부른다.
+pub fn window_works() {
+    let _ = std::fs::write(renderer_file(), std::env::var(RENDERER).unwrap_or_default());
 }
 
 /// 창 프로그램은 콘솔이 없으므로, 터미널에서 실행했을 때 그 터미널에 출력하도록 붙인다.

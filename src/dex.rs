@@ -3,6 +3,7 @@ use crate::apps::{self, App};
 use crate::device::{self, Props, Status, Target};
 use crate::layout::{self, Cell};
 use crate::mdns;
+use crate::pair::{self, Pairing};
 use crate::platform::{self, ADB, SCRCPY, data_dir, installed_path};
 use crate::screen::{self, Size};
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,30 @@ impl Tools {
         let found = if missing.is_empty() { vec![] } else { mdns::find_phones(&missing) };
         let connect = |addr: &SocketAddr| self.adb(&["connect", &addr.to_string()]).is_ok_and(|o| o.contains("connected to"));
         found.iter().filter(|addr| connect(addr)).count() > 0
+    }
+
+    /// QR 코드를 찍은 폰이 있으면 페어링하고 일련번호를 돌려준다. 아직 없으면 None.
+    pub fn pair(&self, pairing: &Pairing) -> Option<Result<String, String>> {
+        let addr = mdns::find_pairing(&pairing.name).first()?.to_string();
+        let output = self.adb(&["pair", &addr, &pairing.password]);
+        Some(match output.as_deref().map(pair::paired_serial) {
+            Ok(Some(serial)) => Ok(serial.to_owned()),
+            _ => Err("폰과 페어링하지 못했습니다. '케이블 없이 연결'을 다시 눌러 새 QR 코드를 찍어 주세요.".into()),
+        })
+    }
+
+    /// 방금 페어링한 폰에 연결한다. 폰이 새 연결을 알리기까지 몇 초 걸릴 수 있다.
+    pub fn connect_paired(&self, serial: &str) -> Result<(), String> {
+        self.remember(serial);
+        for _ in 0..15 {
+            for addr in mdns::find_phones(&[serial.to_owned()]) {
+                if self.adb(&["connect", &addr.to_string()]).is_ok_and(|o| o.contains("connected to")) {
+                    return Ok(());
+                }
+            }
+            sleep(Duration::from_millis(400));
+        }
+        Err("페어링은 됐지만 폰에 연결하지 못했습니다. 폰의 '무선 디버깅'을 껐다 켜 보세요. 켜지면 자동으로 연결합니다.".into())
     }
 
     /// 다음에 케이블 없이 찾을 수 있게 폰의 일련번호를 저장한다.

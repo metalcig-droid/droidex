@@ -7,6 +7,7 @@ mod dex;
 mod guide;
 mod layout;
 mod mdns;
+mod pair;
 #[cfg_attr(unix, path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
@@ -22,6 +23,11 @@ fn main() {
         platform::attach_console();
         check();
         return;
+    }
+    // 그래픽 드라이버가 앱을 강제로 끝낼 수 있어, 창은 자식 프로세스에서 띄우고 지켜본다.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() != Some(platform::WINDOW_ARG) {
+        std::process::exit(platform::launch());
     }
     if let Err(error) = run() {
         platform::show_error(&error);
@@ -46,7 +52,16 @@ fn run() -> Result<(), String> {
         ..Default::default()
     };
     eframe::run_native("DroiDex", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, tools)))))
-        .map_err(|e| format!("화면을 열지 못했습니다: {e}"))
+        .map_err(|e| {
+            // 부모가 다른 방식으로 다시 시도한다.
+            #[cfg(windows)]
+            {
+                eprintln!("{e}");
+                std::process::exit(platform::SCREEN_FAILED)
+            }
+            #[cfg(unix)]
+            format!("화면을 열지 못했습니다: {e}")
+        })
 }
 
 /// 문제를 신고받을 때 쓰는 터미널 진단
