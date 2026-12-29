@@ -13,8 +13,9 @@ echo $$ > $pid
 locked() { dumpsys trust | grep -m 1 deviceLocked= | grep -q deviceLocked=1; }
 # 지금 쓰는 폰 화면의 번호. 플립을 접으면 안쪽 화면(0번) 대신 바깥 화면(1번)이 켜진다.
 screen() { dumpsys display 2> /dev/null | awk '/^ *Display [0-9]+:/ { id = $2 + 0 } /mIsEnabled=true/ { print id; exit }'; }
-# 폰 자체 화면에 Shift 키를 보내 잠들지 않게 한다. PC 창의 입력에는 섞이지 않는다.
-stay_awake() { timeout 3 input -d $now keyevent SHIFT_LEFT; }
+# 아무 동작이 없는 키를 보내 잠들지 않게 한다. 화면 번호(-d)를 지정하면 폰이 그 화면을 앞으로 옮겨
+# PC 창에서 폰 키보드가 떨어지고 한글을 입력할 수 없게 되므로, 지금 쓰고 있는 화면에 보낸다.
+stay_awake() { timeout 3 input keyevent UNKNOWN; }
 # 폰의 실제 화면을 끈 이유: lock(잠긴 폰을 깨움), keep(자동 잠금을 막음). 켜져 있으면 비어 있다.
 dark=
 while sleep 1; pgrep -f '[s]crcpy.Server' > /dev/null; do
