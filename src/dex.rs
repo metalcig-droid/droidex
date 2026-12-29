@@ -317,6 +317,7 @@ impl Tools {
     fn launch(&self, exe: &str, target: &Target, args: &[String], log_path: &Path) -> Result<Child, String> {
         let err = |e: io::Error| format!("창을 실행하지 못했습니다: {e}");
         let log = File::create(log_path).map_err(err)?;
+        self.keep_windows_alive(target);
         let mut child = platform::detach(&mut self.scrcpy(exe, target))
             .args(args)
             // 폰에 실제 키보드처럼 연결한다. 기본 방식으로는 한글이 입력되지 않는다.
@@ -335,6 +336,7 @@ impl Tools {
                 return Err(format!("창이 바로 종료되었습니다.\n\n{}", tail(&text, 6)));
             }
             if text.contains("New display:") {
+                // 앞의 창이 막 닫히던 참이면 그 창과 함께 끝났을 수 있으므로 다시 확인한다.
                 self.keep_windows_alive(target);
                 return Ok(child);
             }
@@ -346,7 +348,7 @@ impl Tools {
         }
     }
 
-    /// 폰을 잠가도 창이 검게 꺼지지 않게 한다. 폰에서 한 번에 하나만 돌고, 이 앱을 닫아도 창이 남아 있으면 계속된다.
+    /// 폰을 깨우고, 폰을 잠가도 창이 검게 꺼지지 않게 한다. 폰에서 한 번에 하나만 돌고, 이 앱을 닫아도 창이 남아 있으면 계속된다.
     fn keep_windows_alive(&self, target: &Target) {
         if target.sdk < DISPLAY_POWER_SDK {
             return;
@@ -355,11 +357,18 @@ impl Tools {
         let child = platform::detach(&mut Command::new(self.dir.join(ADB)))
             .args(["-s", &target.id, "shell", include_str!("awake.sh")])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn();
         if let Ok(mut child) = child {
-            std::thread::spawn(move || child.wait());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                // 폰이 깨어나면 한 글자 이상 온다.
+                let _ = child.stdout.as_mut().unwrap().read(&mut [0; 16]);
+                let _ = tx.send(());
+                child.wait()
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(10));
         }
     }
 
