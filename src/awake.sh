@@ -3,7 +3,12 @@
 # PC의 창이 모두 닫히면 끝나고, 폰은 원래대로 잠든다.
 pid=/data/local/tmp/droidex-awake.pid
 keep=/data/local/tmp/droidex-keep
-grep -qs droidex-awake /proc/$(cat $pid 2>/dev/null)/cmdline && exit
+old=$(cat $pid 2> /dev/null)
+# 같은 스크립트가 돌고 있으면 그대로 두고, 이전 버전의 것이면 바꾼다.
+if grep -qs droidex-awake /proc/$old/cmdline; then
+    cmp -s /proc/$old/cmdline /proc/$$/cmdline && exit
+    kill $old
+fi
 echo $$ > $pid
 locked() { dumpsys trust | grep -m 1 deviceLocked= | grep -q deviceLocked=1; }
 # 지금 쓰는 폰 화면의 번호. 플립을 접으면 안쪽 화면(0번) 대신 바깥 화면(1번)이 켜진다.
@@ -28,7 +33,11 @@ while sleep 1; pgrep -f '[s]crcpy.Server' > /dev/null; do
         *mWakefulness=Awake*)
             if [ "$dark" = lock ]; then
                 if locked; then
+                    was_locked=1
                     # 잠금 화면은 몇 초 만에 꺼지므로 막는다.
+                    stay_awake
+                elif [ ! "$was_locked" ]; then
+                    # 폰 설정 때문에 바로 잠기지 않은 경우. 잠금을 푼 것이 아니므로 화면을 켜지 않는다.
                     stay_awake
                 else
                     cmd display power-reset $at
@@ -63,8 +72,15 @@ while sleep 1; pgrep -f '[s]crcpy.Server' > /dev/null; do
                 dark=
             else
                 sleep 1
+                # 시간이 지나 잠든 폰은 몇 초 뒤에야 잠긴다. 그 전에 깨웠으면 전원 버튼을 눌러 바로 잠근다.
+                if ! locked; then
+                    input keyevent POWER
+                    sleep 1
+                    input keyevent WAKEUP
+                    sleep 1
+                fi
                 cmd display power-off $now
-                dark=lock at=$now
+                dark=lock at=$now was_locked=
             fi
             ;;
     esac
