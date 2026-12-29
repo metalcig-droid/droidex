@@ -55,8 +55,11 @@ fn check() {
     println!("없는 라이브러리: {}", if missing.is_empty() { "없음".into() } else { missing.join(", ") });
     match dex::Tools::extract() {
         Ok(tools) => {
-            println!("폰 상태: {:?}", tools.status(&mut HashMap::new()).0);
-            println!("DeX 실행 중: {}", if tools.running().is_some() { "예" } else { "아니요" });
+            let (status, phones, _) = tools.status(&mut HashMap::new());
+            println!("폰 상태: {status:?}");
+            for phone in phones {
+                println!("{}: DeX 실행 중 {}", phone.model, if tools.running(&phone).is_some() { "예" } else { "아니요" });
+            }
         }
         Err(e) => println!("내장 파일 준비 실패: {e}"),
     }

@@ -26,10 +26,9 @@ struct Shared {
     new_phone: Option<Status>,
     /// 쓰고 있는 폰의 일련번호. 다른 폰을 꽂아도 직접 바꾸기 전에는 그대로 둔다.
     chosen: Option<String>,
-    running: bool,
-    /// DeX가 떠 있는 폰의 일련번호와 모델
-    dex_phone: Option<(String, String)>,
-    /// DeX가 떠 있는데 폰이 잠겨 있는지
+    /// DeX가 떠 있는 폰들의 일련번호
+    dex_on: Vec<String>,
+    /// 쓰고 있는 폰의 DeX가 떠 있는데 폰이 잠겨 있는지
     phone_locked: bool,
     /// 폰의 소리를 PC로 가져오고 있는 앱 창
     sound_window: Option<String>,
@@ -58,8 +57,8 @@ pub struct App {
     /// 소리를 PC 대신 폰에서 낸다
     phone_audio: bool,
     installed: bool,
-    /// 실행 중에 해상도나 소리 출력을 바꿔 다시 시작해야 적용되는 상태
-    needs_restart: bool,
+    /// 실행 중에 해상도나 소리 출력을 바꿔 DeX를 다시 시작해야 적용되는 폰들의 일련번호
+    needs_restart: Vec<String>,
     /// 앱 목록 화면을 보고 있는지
     show_apps: bool,
     search: String,
@@ -112,7 +111,7 @@ impl App {
             keep_unlocked: config.keep_unlocked,
             phone_audio: config.phone_audio,
             installed: dex::is_installed(),
-            needs_restart: false,
+            needs_restart: vec![],
             show_apps: false,
             search: String::new(),
         };
@@ -140,10 +139,9 @@ impl App {
                         }
                     }
                 }
-                let running = tools.running().is_some();
-                let dex_phone = tools.dex_phone();
+                let dex_on = running_on(&tools, &phones);
                 let phone_locked = match &status {
-                    Status::Ready(t) => is_dex_phone(&dex_phone, t) && running && tools.phone_locked(t),
+                    Status::Ready(t) => dex_on.contains(&t.serial) && tools.phone_locked(t),
                     _ => false,
                 };
                 let sound_window = match &status {
@@ -151,7 +149,7 @@ impl App {
                     _ => None,
                 };
                 let start = match &status {
-                    Status::Ready(t) if auto_start && !running && t.dex => Some(t.clone()),
+                    Status::Ready(t) if auto_start && !dex_on.contains(&t.serial) && t.dex => Some(t.clone()),
                     _ => None,
                 };
                 auto_start &= match status {
@@ -167,8 +165,7 @@ impl App {
                     }
                     s.phones = phones;
                     s.new_phone = new_phone;
-                    s.running = running;
-                    s.dex_phone = dex_phone;
+                    s.dex_on = dex_on;
                     s.phone_locked = phone_locked;
                     s.sound_window = sound_window;
                 }
@@ -201,11 +198,11 @@ fn act(
     }
     std::thread::spawn(move || {
         let result = work(&tools);
-        let (running, dex_phone) = (tools.running().is_some(), tools.dex_phone());
+        let phones = shared.lock().unwrap().phones.clone();
+        let dex_on = running_on(&tools, &phones);
         let mut s = shared.lock().unwrap();
         s.busy = None;
-        s.running = running;
-        s.dex_phone = dex_phone;
+        s.dex_on = dex_on;
         if let Err(text) = result {
             s.message = Some(Message { text, error: true });
         }
@@ -214,14 +211,14 @@ fn act(
     });
 }
 
+/// DeX가 떠 있는 폰들의 일련번호
+fn running_on(tools: &Tools, phones: &[Target]) -> Vec<String> {
+    phones.iter().filter(|t| tools.running(t).is_some()).map(|t| t.serial.clone()).collect()
+}
+
 fn start_dex(ctx: &egui::Context, tools: &Arc<Tools>, shared: &Arc<Mutex<Shared>>, target: Target) {
     let chosen = shared.clone();
     act(ctx, tools, shared, "DeX를 시작하고 있습니다…", move |t| t.start(&target, dex_screen(&chosen)));
-}
-
-/// DeX가 이 폰의 것인지. 이전 버전이 띄운 DeX는 어느 폰인지 알 수 없으므로 이 폰으로 본다.
-fn is_dex_phone(dex_phone: &Option<(String, String)>, target: &Target) -> bool {
-    dex_phone.as_ref().is_none_or(|(serial, _)| *serial == target.serial)
 }
 
 /// DeX 해상도와 전체 화면 여부. 앱을 연 직후에는 모니터 정보가 올 때까지 잠깐 기다린다.
@@ -258,11 +255,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let monitor = monitor_size(&ctx);
-        let (status, running, busy, message, dex_phone) = {
+        let (status, running, busy, message) = {
             let mut s = self.shared.lock().unwrap();
             s.monitor = monitor.or(s.monitor);
             let m = s.message.as_ref().map(|m| (m.text.clone(), m.error));
-            (s.status.clone(), s.running, s.busy, m, s.dex_phone.clone())
+            let running = matches!(&s.status, Some(Status::Ready(t)) if s.dex_on.contains(&t.serial));
+            (s.status.clone(), running, s.busy, m)
         };
         #[cfg(debug_assertions)]
         let (status, running, busy) = demo().unwrap_or((status, running, busy));
@@ -327,8 +325,8 @@ impl eframe::App for App {
                     && (self.show_apps || !target.dex)
                 {
                     self.apps_page(ui, &ctx, target);
-                } else if running && !matches!(&status, Some(Status::Ready(t)) if !is_dex_phone(&dex_phone, t)) {
-                    self.running_page(ui, &ctx, status.as_ref());
+                } else if running && let Some(Status::Ready(target)) = &status {
+                    self.running_page(ui, &ctx, target);
                 } else if let Some(status) = status {
                     self.guide_page(ui, &ctx, &status);
                 } else {
@@ -340,7 +338,7 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn running_page(&mut self, ui: &mut Ui, ctx: &egui::Context, status: Option<&Status>) {
+    fn running_page(&mut self, ui: &mut Ui, ctx: &egui::Context, target: &Target) {
         stepper(ui, STEPS.len());
         title(ui, "DeX가 실행 중입니다");
         lead(ui, "이 창은 닫아도 DeX는 계속 실행됩니다. 끝낼 때는 DeX 창을 닫거나 아래 버튼을 누르세요.");
@@ -351,44 +349,36 @@ impl App {
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             if ui.add_sized([180.0, 46.0], Button::new(RichText::new("DeX 종료").size(17.0))).clicked() {
-                self.act(ctx, "DeX를 종료하고 있습니다…", |t| {
-                    t.stop();
+                let target = target.clone();
+                self.act(ctx, "DeX를 종료하고 있습니다…", move |t| {
+                    t.stop(&target);
                     Ok(())
                 });
             }
-            if let Some(Status::Ready(target)) = status
-                && ui.add_sized([200.0, 46.0], Button::new(RichText::new("최근 앱 화면 닫기").size(17.0))).clicked()
-            {
+            if ui.add_sized([200.0, 46.0], Button::new(RichText::new("최근 앱 화면 닫기").size(17.0))).clicked() {
                 let target = target.clone();
                 self.act(ctx, "최근 앱 화면을 닫고 있습니다…", move |t| t.close_recents(&target));
             }
             self.apps_button(ui, 46.0);
         });
-        if let Some(Status::Ready(target)) = status {
-            ui.horizontal_wrapped(|ui| {
-                ui.set_min_height(40.0);
-                ui.label(RichText::new("창 정렬").size(16.0));
-                for (name, cells) in LAYOUTS {
-                    if layout_button(ui, name, cells) {
-                        let target = target.clone();
-                        self.act(ctx, "창을 정렬하고 있습니다…", move |t| t.arrange(&target, cells));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(40.0);
+            ui.label(RichText::new("창 정렬").size(16.0));
+            for (name, cells) in LAYOUTS {
+                if layout_button(ui, name, cells) {
+                    let target = target.clone();
+                    self.act(ctx, "창을 정렬하고 있습니다…", move |t| t.arrange(&target, cells));
                 }
-            });
+            }
+        });
+        if self.resolution_picker(ui) | self.sound_picker(ui) {
+            self.mark_restart();
         }
-        self.needs_restart |= self.resolution_picker(ui);
-        self.needs_restart |= self.sound_picker(ui);
-        if self.needs_restart
-            && let Some(Status::Ready(target)) = status
-        {
+        if self.needs_restart.contains(&target.serial) {
             lead(ui, "바꾼 설정은 DeX를 다시 시작하면 적용됩니다. DeX에서 열어 둔 앱은 종료됩니다.");
             if primary(ui, "다시 시작") {
-                self.needs_restart = false;
-                let (target, chosen) = (target.clone(), self.shared.clone());
-                self.act(ctx, "DeX를 다시 시작하고 있습니다…", move |t| {
-                    t.stop();
-                    t.start(&target, dex_screen(&chosen))
-                });
+                self.needs_restart.retain(|serial| *serial != target.serial);
+                start_dex(ctx, &self.tools, &self.shared, target.clone());
             }
         }
         ui.add_space(12.0);
@@ -515,6 +505,11 @@ impl App {
         true
     }
 
+    /// 해상도와 소리 출력은 모든 폰에 함께 쓰므로, 바꾸면 떠 있는 DeX는 모두 다시 시작해야 적용된다.
+    fn mark_restart(&mut self) {
+        self.needs_restart = self.shared.lock().unwrap().dex_on.clone();
+    }
+
     fn apps_button(&mut self, ui: &mut Ui, height: f32) {
         self.show_apps |= ui.add_sized([180.0, height], Button::new(RichText::new("앱을 창으로 열기").size(17.0))).clicked();
     }
@@ -546,7 +541,7 @@ impl App {
             }
         });
         if self.sound_picker(ui) {
-            self.needs_restart |= self.shared.lock().unwrap().running;
+            self.mark_restart();
         }
         if reload {
             let (target, shared) = (target.clone(), self.shared.clone());
@@ -597,10 +592,8 @@ impl App {
         }
         match status {
             Status::Ready(target) => {
-                let elsewhere = self.shared.lock().unwrap().dex_phone.clone();
-                if let Some((_, model)) = elsewhere {
-                    lead(ui, &format!("지금 {model}의 DeX가 실행 중입니다. 여기서 DeX를 시작하면 {model}의 DeX는 종료됩니다."));
-                }
+                // 새로 시작하는 DeX에는 바꾼 설정이 바로 적용된다.
+                self.needs_restart.retain(|serial| *serial != target.serial);
                 ui.horizontal_wrapped(|ui| {
                     if primary(ui, "DeX 시작") {
                         start_dex(ctx, &self.tools, &self.shared, target.clone());
@@ -616,8 +609,9 @@ impl App {
                     }
                     self.apps_button(ui, 50.0);
                 });
-                self.resolution_picker(ui);
-                self.sound_picker(ui);
+                if self.resolution_picker(ui) | self.sound_picker(ui) {
+                    self.mark_restart();
+                }
                 if !target.wireless {
                     lead(ui, "무선으로 시작한 뒤에는 케이블을 뽑아도 됩니다. PC와 폰이 같은 공유기에 연결되어 있어야 합니다.\n개발자 옵션의 '무선 디버깅'도 켜 두면 다음부터는 케이블 없이 폰을 자동으로 찾습니다.");
                 }

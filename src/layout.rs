@@ -27,7 +27,7 @@ pub struct Window<'a> {
 }
 
 pub const FULLSCREEN: u32 = 1;
-const FREEFORM: u32 = 5;
+pub const FREEFORM: u32 = 5;
 
 /// 앱을 전체 화면이나 창으로 여는 폰 명령. 실행 중인 앱은 종료되지 않고 창으로 바뀌지만, 전체 화면으로는 바뀌지 않는다.
 pub fn set_mode(display: &str, mode: u32, user: &str, package: &str) -> String {

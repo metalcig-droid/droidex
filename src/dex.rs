@@ -16,7 +16,8 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// 이 버전(안드로이드 17)부터는 데스크톱 모드를 따로 요청해야 앱이 전체 화면이 아닌 창으로 열린다.
+/// 앱이 전체 화면이 아닌 창으로 열리게 하는 방법이 이 버전(안드로이드 17)부터 다르다.
+/// 이 버전부터는 scrcpy에 데스크톱 모드를 요청하고, 그 전에는 화면을 만든 뒤 창 모드로 바꾼다.
 const DESKTOP_MODE_SDK: u32 = 37;
 /// 이 버전(안드로이드 15)부터 폰의 실제 화면만 따로 끌 수 있다.
 const DISPLAY_POWER_SDK: u32 = 35;
@@ -169,16 +170,22 @@ impl Tools {
         device::parse_props(&self.adb(&["-s", id, "shell", cmd]).ok()?)
     }
 
-    /// DeX 창을 띄우고(다른 폰의 DeX가 떠 있으면 끝내고), 폰에 화면이 만들어질 때까지 기다린다.
+    /// DeX 창을 띄우고(이 폰의 DeX가 이미 떠 있으면 끝내고), 폰에 화면이 만들어질 때까지 기다린다.
     pub fn start(&self, target: &Target, (size, fullscreen): (Size, bool)) -> Result<(), String> {
         let mut args = screen::scrcpy_args(size);
         args.extend(fullscreen.then(|| "--fullscreen".into()));
         args.extend((target.sdk >= DESKTOP_MODE_SDK).then(|| "--vd-desktop-mode".into()));
         args.extend(load_config().phone_audio.then(|| "--no-audio".into()));
         args.push(format!("--window-title=DeX - {}", target.model));
-        self.stop();
-        let _ = fs::write(dex_record(), format!("{}\n{}", target.serial, target.model));
-        let mut child = self.launch(SCRCPY, target, &args, &data_dir().join("scrcpy.log"))?;
+        self.stop(target);
+        fs::create_dir_all(data_dir().join("dex")).map_err(|e| e.to_string())?;
+        let mut child = self.launch(SCRCPY, target, &args, &dex_file(target, "log"))?;
+        fs::write(dex_file(target, "pid"), child.id().to_string()).map_err(|e| e.to_string())?;
+        if target.sdk < DESKTOP_MODE_SDK {
+            let (display, _) = current_display(target)?;
+            let mode = layout::FREEFORM.to_string();
+            self.adb(&["-s", &target.id, "shell", "wm", "set-display-windowing-mode", "-d", &display, &mode])?;
+        }
         std::thread::spawn(move || child.wait());
         let _ = update_config(|c| c.started_once = true);
         Ok(())
@@ -195,7 +202,7 @@ impl Tools {
         }
         // 폰의 소리는 폰마다 한 창으로만 보낼 수 있다.
         let silent = load_config().phone_audio
-            || self.dex_phone().is_some_and(|(serial, _)| serial == target.serial)
+            || self.running(target).is_some()
             || self.sound_window(target).is_some();
         let mut args = vec![
             format!("--new-display={APP_SIZE}"),
@@ -331,23 +338,17 @@ impl Tools {
         self.adb(&["-s", &target.id, "shell", "dumpsys trust | grep -m 1 deviceLocked="]).is_ok_and(|out| out.contains("deviceLocked=1"))
     }
 
-    /// 이 앱이 띄운 DeX 창의 프로세스 번호
-    pub fn running(&self) -> Option<u32> {
-        platform::find_process(&self.dir.join(SCRCPY))
+    /// 이 폰의 DeX 창의 프로세스 번호. 이 앱을 껐다 켜도 알 수 있게 파일에 적어 둔 것을 읽는다.
+    pub fn running(&self, target: &Target) -> Option<u32> {
+        let pid = fs::read_to_string(dex_file(target, "pid")).ok()?.parse().ok()?;
+        platform::is_process(pid, &self.dir.join(SCRCPY)).then_some(pid)
     }
 
-    /// DeX가 떠 있으면 그 폰의 일련번호와 모델
-    pub fn dex_phone(&self) -> Option<(String, String)> {
-        self.running()?;
-        let record = fs::read_to_string(dex_record()).ok()?;
-        record.split_once('\n').map(|(serial, model)| (serial.to_owned(), model.to_owned()))
-    }
-
-    pub fn stop(&self) {
-        if let Some(pid) = self.running() {
+    pub fn stop(&self, target: &Target) {
+        if let Some(pid) = self.running(target) {
             platform::close_process(pid);
             let deadline = Instant::now() + Duration::from_secs(5);
-            while self.running().is_some() && Instant::now() < deadline {
+            while self.running(target).is_some() && Instant::now() < deadline {
                 sleep(Duration::from_millis(100));
             }
         }
@@ -355,7 +356,7 @@ impl Tools {
 
     /// 열린 채 닫히지 않는 최근 앱 화면을 닫는다. 가상 화면에서는 홈·뒤로 버튼이 듣지 않는다.
     pub fn close_recents(&self, target: &Target) -> Result<(), String> {
-        let (display, _) = current_display()?;
+        let (display, _) = current_display(target)?;
         let activities = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"])?;
         if let Some(task) = recents_task(&activities, &display) {
             self.adb(&["-s", &target.id, "shell", "am", "stack", "remove", task])?;
@@ -365,7 +366,7 @@ impl Tools {
 
     /// DeX에 열린 창들을 칸에 맞춰 배치한다. 칸보다 창이 많으면 오래된 창은 그대로 둔다.
     pub fn arrange(&self, target: &Target, cells: &[Cell]) -> Result<(), String> {
-        let (display, size) = current_display()?;
+        let (display, size) = current_display(target)?;
         let activities = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"])?;
         let windows = layout::windows(&activities, &display);
         if windows.is_empty() {
@@ -407,9 +408,9 @@ fn sound_record(target: &Target) -> PathBuf {
     data_dir().join("apps").join(format!("{}.sound", target.serial))
 }
 
-/// DeX를 띄운 폰의 일련번호와 모델을 적어 두는 파일
-fn dex_record() -> PathBuf {
-    data_dir().join("dex.txt")
+/// 폰마다 DeX의 프로세스 번호(pid)와 scrcpy 기록(log)을 두는 파일
+fn dex_file(target: &Target, kind: &str) -> PathBuf {
+    data_dir().join("dex").join(format!("{}.{kind}", target.serial))
 }
 
 pub fn is_installed() -> bool {
@@ -451,8 +452,8 @@ fn wifi_ip(output: &str) -> Option<&str> {
 }
 
 /// 실행 중인 DeX 화면의 번호와 크기
-fn current_display() -> Result<(String, Size), String> {
-    let log = fs::read_to_string(data_dir().join("scrcpy.log")).unwrap_or_default();
+fn current_display(target: &Target) -> Result<(String, Size), String> {
+    let log = fs::read_to_string(dex_file(target, "log")).unwrap_or_default();
     parse_display(&log).ok_or_else(|| "DeX 화면을 찾지 못했습니다. DeX를 다시 시작해 주세요.".into())
 }
 

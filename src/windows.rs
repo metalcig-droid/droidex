@@ -9,9 +9,8 @@ use std::process::Command;
 use std::ptr::null_mut;
 use std::time::Duration;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -97,31 +96,6 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
 /// 윈도우에서는 이 앱을 닫아도 자식 프로세스가 유지된다.
 pub fn detach(cmd: &mut Command) -> &mut Command {
     quiet(cmd)
-}
-
-/// 이 실행 파일로 떠 있는 프로세스 번호
-pub fn find_process(exe: &Path) -> Option<u32> {
-    let name = exe.file_name()?;
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..std::mem::zeroed() };
-        let mut found = None;
-        let mut more = Process32FirstW(snapshot, &mut entry);
-        while more != 0 && found.is_none() {
-            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-            if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name)
-                && is_process(entry.th32ProcessID, exe)
-            {
-                found = Some(entry.th32ProcessID);
-            }
-            more = Process32NextW(snapshot, &mut entry);
-        }
-        CloseHandle(snapshot);
-        found
-    }
 }
 
 /// 이 번호의 프로세스가 아직 이 실행 파일인지
@@ -304,11 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn finds_own_process() {
+    fn recognizes_own_process() {
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(find_process(&exe), Some(std::process::id()));
-        assert_eq!(find_process(&exe.with_file_name("none.exe")), None);
         assert!(is_process(std::process::id(), &exe));
+        assert!(!is_process(std::process::id(), &exe.with_file_name("none.exe")));
         usb_nodes();
     }
 }

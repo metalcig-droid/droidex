@@ -59,15 +59,7 @@ pub fn detach(cmd: &mut Command) -> &mut Command {
     cmd.process_group(0)
 }
 
-/// 이 실행 파일로 떠 있는 프로세스 번호. /proc의 경로와 비교하므로 심볼릭 링크가 없는 경로여야 한다.
-pub fn find_process(exe: &Path) -> Option<u32> {
-    fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
-        let pid = e.file_name().to_str()?.parse().ok()?;
-        (fs::read_link(e.path().join("exe")).ok()? == exe).then_some(pid)
-    })
-}
-
-/// 이 번호의 프로세스가 아직 이 실행 파일인지
+/// 이 번호의 프로세스가 아직 이 실행 파일인지. /proc의 경로와 비교하므로 심볼릭 링크가 없는 경로여야 한다.
 pub fn is_process(pid: u32, exe: &Path) -> bool {
     fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p == exe)
 }
