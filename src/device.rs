@@ -224,14 +224,14 @@ mod tests {
     fn parses_device_list_and_skips_emulators() {
         let out = "* daemon started successfully\nList of devices attached\n\
             R3CX00TESTK            device usb:3-10 product:b7sksx\n\
-            192.168.45.178:5555\tunauthorized\n\
+            192.168.0.10:5555\tunauthorized\n\
             emulator-5572          offline transport_id:1\n\
             R9 no permissions (missing udev rules?); see [http://x]\n\n";
         assert_eq!(
             parse_adb_devices(out),
             vec![
                 adb("R3CX00TESTK", AdbState::Device),
-                adb("192.168.45.178:5555", AdbState::Unauthorized),
+                adb("192.168.0.10:5555", AdbState::Unauthorized),
                 adb("R9", AdbState::NoPermission),
             ]
         );

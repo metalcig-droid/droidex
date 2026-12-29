@@ -39,7 +39,8 @@ mkdir -p "$out/licenses"
 cp --remove-destination target/dist/release/droidex README.md "$out/"
 cp assets/scrcpy/LICENSE "$out/licenses/scrcpy-LICENSE.txt"
 cp assets/fonts/OFL.txt "$out/licenses/Pretendard-OFL.txt"
-tar czf dist/droidex-x86_64.tar.gz -C dist droidex
+cp assets/LGPL-2.1.txt "$out/licenses/FFmpeg-libusb-LGPL-2.1.txt"
+tar czf dist/droidex-x86_64.tar.gz --owner=0 --group=0 --numeric-owner -C dist droidex
 
 win=dist/droidex-windows
 mkdir -p "$win/licenses"

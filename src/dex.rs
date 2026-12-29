@@ -528,8 +528,8 @@ mod tests {
     fn finds_wifi_address() {
         let out = "1: lo    inet 127.0.0.1/8 scope host lo\\ valid_lft forever\n\
             20: rmnet1    inet 10.33.1.2/30 scope global rmnet1\n\
-            34: wlan0    inet 192.168.45.178/24 brd 192.168.45.255 scope global wlan0\n";
-        assert_eq!(wifi_ip(out), Some("192.168.45.178"));
+            34: wlan0    inet 192.168.0.10/24 brd 192.168.0.255 scope global wlan0\n";
+        assert_eq!(wifi_ip(out), Some("192.168.0.10"));
         assert_eq!(wifi_ip("1: lo    inet 127.0.0.1/8 scope host lo"), None);
     }
 

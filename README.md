@@ -1,7 +1,13 @@
 # DroiDex
 
 폰의 앱을 하나씩, 또는 갤럭시 폰의 삼성 DeX를 리눅스 PC에서 창으로 띄우는 앱입니다.
-윈도우용은 `droidex-windows-x86_64.zip`을 받아 압축을 풀고 `droidex.exe`를 실행하세요. 자세한 내용은 그 안의 `README.txt`에 있습니다.
+삼성전자와 관련 없는 비공식 앱입니다.
+
+## 내려받기
+
+- **윈도우:** [droidex-windows-x86_64.zip](https://github.com/metalcig-droid/droidex/releases/latest/download/droidex-windows-x86_64.zip)을 받아 압축을 풀고 `droidex.exe`를 실행하세요. 자세한 내용은 그 안의 `README.txt`에 있습니다.
+  게시자 인증서가 없어 "Windows의 PC 보호" 창이 뜨면 **추가 정보 > 실행**을 누릅니다. 윈도우에서는 아직 충분히 시험하지 못했습니다.
+- **리눅스:** [droidex-x86_64.tar.gz](https://github.com/metalcig-droid/droidex/releases/latest/download/droidex-x86_64.tar.gz)
 
 ## 필요한 것
 
@@ -52,7 +58,7 @@ tar xzf droidex-x86_64.tar.gz
 ## 문제가 생기면
 
 `./droidex --check`를 실행하면 없는 라이브러리와 폰 상태를 보여줍니다.
-실행 기록은 DeX가 `~/.local/share/droidex/scrcpy.log`, 앱 창이 `~/.local/share/droidex/apps/`에 있습니다.
+실행 기록은 DeX가 `~/.local/share/droidex/dex/`, 앱 창이 `~/.local/share/droidex/apps/`에 있습니다.
 
 ## 제거
 
@@ -68,5 +74,5 @@ sudo rm -f /etc/udev/rules.d/70-droidex.rules
 
 ## 포함된 소프트웨어
 
-[scrcpy](https://github.com/Genymobile/scrcpy)와 adb(Apache-2.0), [Pretendard](https://github.com/orioncactus/pretendard)(OFL-1.1).
-삼성전자와 관련 없는 비공식 앱입니다.
+[scrcpy](https://github.com/Genymobile/scrcpy)와 adb(Apache-2.0), [FFmpeg](https://ffmpeg.org)(LGPL-2.1+), [SDL](https://libsdl.org)(zlib), [libusb](https://libusb.info)(LGPL-2.1+), [Pretendard](https://github.com/orioncactus/pretendard)(OFL-1.1).
+scrcpy 공식 배포본의 파일을 수정 없이 사용합니다. 그 밖에 쓰는 Rust 라이브러리는 `Cargo.lock`에 있습니다.
