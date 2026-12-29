@@ -18,6 +18,8 @@ use eframe::egui::{IconData, ViewportBuilder};
 use std::collections::HashMap;
 
 fn main() {
+    // 뒤에 남는 adb와 폰 창이 압축을 푼 폴더를 붙잡아 지우지 못하게 되는 것을 막는다.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     if std::env::args().nth(1).as_deref() == Some("--check") {
         #[cfg(windows)]
         platform::attach_console();

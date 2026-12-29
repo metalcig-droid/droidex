@@ -34,6 +34,7 @@ DroiDex - 폰의 앱이나 갤럭시의 삼성 DeX를 윈도우 PC에서 창으�
 - %LOCALAPPDATA%\DroiDex
 - %APPDATA%\DroiDex
 - %APPDATA%\Microsoft\Windows\Start Menu\Programs\DroiDex.lnk
+사용 중이라 지워지지 않으면 폰 창을 모두 닫고, 작업 관리자의 [세부 정보]에서 adb.exe를 끝낸 뒤 다시 지우세요.
 
 [포함된 소프트웨어]
 scrcpy, adb (Apache-2.0), FFmpeg (LGPL-2.1+), SDL (zlib), libusb (LGPL-2.1+), Pretendard (OFL-1.1)
