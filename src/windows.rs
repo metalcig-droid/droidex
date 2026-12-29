@@ -7,7 +7,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
@@ -17,6 +19,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const ADB: &str = "adb.exe";
@@ -68,6 +71,59 @@ pub fn missing_names() -> Vec<&'static str> {
 
 pub fn show_error(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("DroiDex").as_ptr(), MB_ICONERROR) };
+}
+
+/// PC 화면에 알림을 띄운다.
+pub fn popup(title: &str, text: &str) -> Result<(), String> {
+    static QUEUE: OnceLock<Sender<(String, String)>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || unsafe { show_popups(&rx) });
+        tx
+    });
+    queue.send((title.into(), text.into())).map_err(|_| "PC 팝업을 띄우지 못했습니다.".into())
+}
+
+/// 윈도우의 알림은 작업 표시줄 아이콘에 딸려 있으므로, 알리는 동안만 아이콘을 둔다.
+unsafe fn show_popups(queue: &Receiver<(String, String)>) {
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let mut icon: NOTIFYICONDATAW = std::mem::zeroed();
+        icon.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        icon.hWnd = CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), module, std::ptr::null());
+        icon.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+        // build.rs가 1번으로 넣은 아이콘
+        icon.hIcon = LoadIconW(module, 1 as _);
+        fill(&mut icon.szTip, "DroiDex");
+        while let Ok(mut next) = queue.recv() {
+            let mut action = NIM_ADD;
+            loop {
+                fill(&mut icon.szInfoTitle, &next.0);
+                fill(&mut icon.szInfo, &next.1);
+                Shell_NotifyIconW(action, &icon);
+                action = NIM_MODIFY;
+                // 바로 바꾸면 앞의 알림을 읽을 수 없다.
+                std::thread::sleep(Duration::from_secs(4));
+                match queue.recv_timeout(Duration::from_secs(6)) {
+                    Ok(more) => next = more,
+                    Err(_) => break,
+                }
+            }
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+        }
+    }
+}
+
+/// 길면 잘라서 넣는다. 끝에는 0이 있어야 한다.
+fn fill(field: &mut [u16], text: &str) {
+    field.fill(0);
+    let mut end = 0;
+    for c in text.chars() {
+        if end + c.len_utf16() >= field.len() {
+            break;
+        }
+        end += c.encode_utf16(&mut field[end..]).len();
+    }
 }
 
 pub const WINDOW_ARG: &str = "--window";

@@ -5,6 +5,7 @@ use crate::guide::{self, STEPS, WELCOME};
 use crate::pair::Pairing;
 use crate::platform::{self, MENU_NAME};
 use crate::layout::{Cell, LAYOUTS};
+use crate::notices::{self, Notice};
 use crate::screen::{self, Size};
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -43,6 +44,12 @@ struct Shared {
     fullscreen: bool,
     /// 앱 목록과 그 목록을 읽은 폰
     apps: Option<(String, Vec<PhoneApp>)>,
+    /// 폰의 알림 목록과 그 폰의 일련번호
+    notices: Option<(String, Vec<Notice>)>,
+    /// 알림 화면을 보고 있는지
+    show_notices: bool,
+    /// 새 알림을 PC 팝업으로 알린다
+    notice_popup: bool,
 }
 
 struct Message {
@@ -78,10 +85,12 @@ fn setup_style(ctx: &egui::Context) {
     let heavy = FontData::from_static(include_bytes!("../assets/fonts/Pretendard-Bold.otf"));
     fonts.font_data.insert("regular".into(), Arc::new(regular));
     fonts.font_data.insert("bold".into(), Arc::new(heavy));
+    let emoji = FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf"));
+    fonts.font_data.insert("emoji".into(), Arc::new(emoji));
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.insert(family, vec!["regular".into()]);
+        fonts.families.insert(family, vec!["regular".into(), "emoji".into()]);
     }
-    fonts.families.insert(bold(), vec!["bold".into()]);
+    fonts.families.insert(bold(), vec!["bold".into(), "emoji".into()]);
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         for font in s.text_styles.values_mut() {
@@ -108,6 +117,7 @@ impl App {
             shared: Arc::new(Mutex::new(Shared {
                 resolution: config.resolution,
                 fullscreen: config.fullscreen,
+                notice_popup: config.notice_popup,
                 ..Default::default()
             })),
             welcome: first_time,
@@ -123,6 +133,7 @@ impl App {
         #[cfg(debug_assertions)]
         let app = Self { welcome: first_time && demo().is_none(), ..app };
         app.watch(cc.egui_ctx.clone(), config.auto_start && !first_time);
+        app.watch_notices(cc.egui_ctx.clone());
         app
     }
 
@@ -179,6 +190,57 @@ impl App {
                     start_dex(&ctx, &tools, &shared, target);
                 }
                 std::thread::sleep(Duration::from_millis(1500));
+            }
+        });
+    }
+
+    /// 알림 화면을 보고 있거나 팝업을 켰으면 폰의 알림을 계속 살핀다.
+    fn watch_notices(&self, ctx: egui::Context) {
+        let (tools, shared) = (self.tools.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            // 폰마다 다음에 쓸 `since`, 지난번 목록, 앱 목록
+            let mut known: HashMap<String, (String, Vec<Notice>, Vec<PhoneApp>)> = HashMap::new();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let (phones, chosen, viewing, popup) = {
+                    let s = shared.lock().unwrap();
+                    (s.phones.clone(), s.chosen.clone(), s.show_notices, s.notice_popup)
+                };
+                if !viewing && !popup {
+                    // 다시 켰을 때 그동안 온 알림이 한꺼번에 뜨지 않게 처음부터 읽는다.
+                    known.clear();
+                    shared.lock().unwrap().notices = None;
+                }
+                for phone in phones {
+                    let shown = viewing && chosen.as_ref() == Some(&phone.serial);
+                    if !shown && !popup {
+                        continue;
+                    }
+                    let since = known.get(&phone.serial).map_or("", |k| &k.0);
+                    let Ok((since, list)) = tools.notices(&phone, since) else { continue };
+                    let first = !known.contains_key(&phone.serial);
+                    let (next, old, apps) = known.entry(phone.serial.clone()).or_default();
+                    *next = since;
+                    if let Some(list) = list {
+                        if apps.is_empty() {
+                            *apps = tools.list_apps(&phone).unwrap_or_default();
+                        }
+                        // 폰이 한동안 끊겼다가 이어지면 많이 쌓여 있을 수 있어 최근 것만 띄운다.
+                        for n in notices::new_popups(old, &list).filter(|_| popup && !first).take(3) {
+                            let _ = platform::popup(&format!("{} - {}", n.app_name(apps), n.title), &n.text);
+                        }
+                        *old = list;
+                    }
+                    if shown {
+                        let mut s = shared.lock().unwrap();
+                        s.notices = Some((phone.serial.clone(), old.clone()));
+                        if s.apps.as_ref().is_none_or(|(id, _)| *id != phone.id) && !apps.is_empty() {
+                            s.apps = Some((phone.id.clone(), apps.clone()));
+                        }
+                        drop(s);
+                        ctx.request_repaint();
+                    }
+                }
             }
         });
     }
@@ -339,6 +401,10 @@ impl eframe::App for App {
                     waiting(ui, text);
                 } else if let Some((pairing, done)) = &self.pairing {
                     pairing_page(ui, pairing, done);
+                } else if let Some(Status::Ready(target)) = &status
+                    && self.shared.lock().unwrap().show_notices
+                {
+                    self.notices_page(ui, &ctx, target);
                 } else if let Some(Status::Ready(target)) = &status
                     && (self.show_apps || !target.dex)
                 {
@@ -563,6 +629,81 @@ impl App {
 
     fn apps_button(&mut self, ui: &mut Ui, height: f32) {
         self.show_apps |= ui.add_sized([180.0, height], Button::new(RichText::new("앱을 창으로 열기").size(17.0))).clicked();
+        if ui.add_sized([100.0, height], Button::new(RichText::new("폰 알림").size(17.0))).clicked() {
+            self.shared.lock().unwrap().show_notices = true;
+        }
+    }
+
+    /// 폰 화면 위쪽을 내리면 보이는 알림 목록
+    fn notices_page(&mut self, ui: &mut Ui, ctx: &egui::Context, target: &Target) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("< 돌아가기").clicked() {
+                self.shared.lock().unwrap().show_notices = false;
+            }
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            title(ui, "폰 알림");
+        });
+        let (list, apps, mut popup) = {
+            let s = self.shared.lock().unwrap();
+            let list = s.notices.as_ref().filter(|(serial, _)| *serial == target.serial).map(|(_, list)| list.clone());
+            let apps = s.apps.as_ref().filter(|(id, _)| *id == target.id).map(|(_, apps)| apps.clone());
+            (list, apps.unwrap_or_default(), s.notice_popup)
+        };
+        ui.spacing_mut().icon_width = 20.0;
+        let toggle = ui.checkbox(&mut popup, "새 알림을 PC 팝업으로 보기").on_hover_text(
+            "폰에서 팝업으로 뜨는 알림이 오면 PC 화면에도 띄웁니다. DroiDex가 켜져 있는 동안만 됩니다.\n메시지 내용이 보이므로 다른 사람과 함께 쓰는 PC에서는 끄세요.",
+        );
+        if toggle.changed() {
+            let shown = if popup { platform::popup("DroiDex", "폰에 새 알림이 오면 이렇게 알려 드립니다.") } else { Ok(()) };
+            let mut s = self.shared.lock().unwrap();
+            s.notice_popup = popup && shown.is_ok();
+            s.message = shown.err().map(|text| Message { text, error: true });
+            let on = s.notice_popup;
+            let _ = dex::update_config(|c| c.notice_popup = on);
+        }
+        let Some(list) = list else {
+            waiting(ui, "폰에서 알림을 읽고 있습니다…");
+            return;
+        };
+        let mut empty = true;
+        for notice in notices::visible(&list) {
+            empty = false;
+            let app = notice.app(&apps);
+            Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                    if let Some(app) = app
+                        && ui.button("앱 열기").clicked()
+                    {
+                        let (target, app) = (target.clone(), app.clone());
+                        self.act(ctx, "앱을 열고 있습니다…", move |t| t.open_app(&target, &app));
+                    }
+                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                        ui.label(RichText::new(format!("{} · {}", notice.app_name(&apps), notice.time())).size(13.5).weak());
+                        // 인증번호 등을 복사할 수 있게 한다.
+                        ui.style_mut().interaction.selectable_labels = true;
+                        if !notice.title.is_empty() {
+                            ui.label(RichText::new(&notice.title).font(FontId::new(16.0, bold())).color(ui.visuals().strong_text_color()));
+                        }
+                        if !notice.text.is_empty() {
+                            ui.label(RichText::new(&notice.text).size(15.0));
+                        }
+                    });
+                });
+            });
+        }
+        if empty {
+            lead(ui, "폰에 알림이 없습니다.");
+        }
+        ui.add_space(8.0);
+        tips(
+            ui,
+            &[
+                "'앱 열기'를 누르면 그 앱의 첫 화면이 PC 창으로 열립니다. 해당 대화방으로 바로 가지는 않습니다.",
+                "알림을 지우거나 답장하는 것은 폰이나 앱 창에서 하세요. 폰이 내용을 숨긴 알림은 여기서도 내용이 보이지 않습니다.",
+            ],
+        );
     }
 
     /// 폰의 앱 목록. 누르면 그 앱이 독립된 PC 창으로 열린다.
@@ -586,6 +727,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add(TextEdit::singleline(&mut self.search).hint_text("앱 이름 검색").desired_width(260.0).margin(Margin::symmetric(12, 9)));
             reload |= ui.button("새로고침").clicked();
+            if ui.button("폰 알림").clicked() {
+                self.shared.lock().unwrap().show_notices = true;
+            }
             if !target.wireless && ui.button("무선으로 전환").on_hover_text("전환한 뒤 케이블을 뽑고 앱을 여세요").clicked() {
                 let usb = target.clone();
                 self.act(ctx, "무선으로 전환하고 있습니다…", move |t| t.go_wireless(&usb).map(|_| ()));

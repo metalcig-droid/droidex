@@ -7,6 +7,7 @@ mod dex;
 mod guide;
 mod layout;
 mod mdns;
+mod notices;
 mod pair;
 #[cfg_attr(unix, path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]

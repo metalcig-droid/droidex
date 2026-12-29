@@ -18,6 +18,8 @@ DroiDex - 폰의 앱이나 갤럭시의 삼성 DeX를 윈도우 PC에서 창으�
 [사용]
 - 폰을 연결하고 [DeX 시작]을 누릅니다.
 - [앱을 창으로 열기]를 누르면 앱을 하나씩 PC 창으로 열 수 있습니다.
+- [폰 알림]을 누르면 폰에 온 카카오톡, 문자, 앱 알림을 볼 수 있습니다.
+  [새 알림을 PC 팝업으로 보기]를 체크하면 DroiDex가 켜져 있는 동안 PC 화면에도 띄웁니다.
 - [케이블 없이 연결]을 누르고 폰의 개발자 옵션 > [무선 디버깅] > [QR 코드로 기기 페어링]으로
   QR 코드를 찍으면 케이블과 USB 드라이버 없이 연결됩니다.
 - 폰의 개발자 옵션에서 [무선 디버깅]을 켜 두면 다음부터 같은 공유기에서 폰을 자동으로 찾습니다.
@@ -37,6 +39,6 @@ DroiDex - 폰의 앱이나 갤럭시의 삼성 DeX를 윈도우 PC에서 창으�
 사용 중이라 지워지지 않으면 폰 창을 모두 닫고, 작업 관리자의 [세부 정보]에서 adb.exe를 끝낸 뒤 다시 지우세요.
 
 [포함된 소프트웨어]
-scrcpy, adb (Apache-2.0), FFmpeg (LGPL-2.1+), SDL (zlib), libusb (LGPL-2.1+), Pretendard (OFL-1.1)
+scrcpy, adb (Apache-2.0), FFmpeg (LGPL-2.1+), SDL (zlib), libusb (LGPL-2.1+), Pretendard (OFL-1.1), Noto Emoji (OFL-1.1)
 scrcpy 배포본의 파일을 수정 없이 사용합니다: https://github.com/Genymobile/scrcpy
 삼성전자와 관련 없는 비공식 앱입니다.

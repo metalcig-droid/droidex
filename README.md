@@ -33,6 +33,8 @@ tar xzf droidex-x86_64.tar.gz
   화면 아래의 **앱을 열면 DeX 바로 시작**을 체크하면 다음부터는 앱을 열 때 DeX까지 바로 시작됩니다.
 - **앱을 창으로 열기**를 누르면 폰의 앱 목록이 나옵니다. 앱을 누르면 독립된 PC 창으로 열리고, 창 크기를 바꾸면 앱 화면도 맞춰 바뀝니다.
   DeX와 함께 쓸 수 있고, DeX가 안 되는 폰에서는 이 화면이 바로 나옵니다. 소리는 폰마다 한 창에서만 PC로 나옵니다.
+- **폰 알림**을 누르면 폰 화면 위쪽을 내린 것처럼 카카오톡, 문자, 앱 알림을 PC에서 볼 수 있습니다. **앱 열기**를 누르면 그 앱이 PC 창으로 열립니다.
+  **새 알림을 PC 팝업으로 보기**를 체크하면 DroiDex가 켜져 있는 동안 새 알림을 PC 화면에도 띄웁니다. 알림 내용은 PC에 저장하지 않습니다.
 - 폰을 두 대 이상 연결하면 위쪽에 **폰 선택**이 나옵니다. 앱 창과 DeX를 폰마다 따로 열어 함께 쓸 수 있습니다.
 - 소리를 PC와 폰 중 어디서 낼지 "소리 출력"에서 고릅니다. 바꾼 뒤 새로 여는 창부터 적용됩니다.
 - 폰을 잠그거나 플립을 접어도 열린 창은 계속 쓸 수 있습니다(안드로이드 15 이상). 잠그면 창이 2초쯤 검게 변했다가 돌아오고, 폰은 잠긴 채 화면만 꺼집니다.
@@ -77,5 +79,5 @@ sudo rm -f /etc/udev/rules.d/70-droidex.rules
 
 ## 포함된 소프트웨어
 
-[scrcpy](https://github.com/Genymobile/scrcpy)와 adb(Apache-2.0), [FFmpeg](https://ffmpeg.org)(LGPL-2.1+), [SDL](https://libsdl.org)(zlib), [libusb](https://libusb.info)(LGPL-2.1+), [Pretendard](https://github.com/orioncactus/pretendard)(OFL-1.1).
+[scrcpy](https://github.com/Genymobile/scrcpy)와 adb(Apache-2.0), [FFmpeg](https://ffmpeg.org)(LGPL-2.1+), [SDL](https://libsdl.org)(zlib), [libusb](https://libusb.info)(LGPL-2.1+), [Pretendard](https://github.com/orioncactus/pretendard)(OFL-1.1), [Noto Emoji](https://github.com/googlefonts/noto-emoji)(OFL-1.1).
 scrcpy 공식 배포본의 파일을 수정 없이 사용합니다. 그 밖에 쓰는 Rust 라이브러리는 `Cargo.lock`에 있습니다.

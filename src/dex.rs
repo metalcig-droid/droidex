@@ -3,6 +3,7 @@ use crate::apps::{self, App};
 use crate::device::{self, Props, Status, Target};
 use crate::layout::{self, Cell};
 use crate::mdns;
+use crate::notices::{self, Notice};
 use crate::pair::{self, Pairing};
 use crate::platform::{self, ADB, SCRCPY, data_dir, installed_path};
 use crate::screen::{self, Size};
@@ -45,6 +46,8 @@ pub struct Config {
     pub keep_unlocked: bool,
     /// 소리를 PC로 가져오지 않고 폰에서 나오게 한다.
     pub phone_audio: bool,
+    /// 폰에 새 알림이 오면 PC에 팝업으로 알린다.
+    pub notice_popup: bool,
     /// 직접 고른 DeX 해상도. 없으면 모니터에 맞춘다.
     pub resolution: Option<Size>,
     /// 모니터 해상도 그대로 전체 화면으로 띄운다. 켜면 resolution은 쓰지 않는다.
@@ -303,6 +306,12 @@ impl Tools {
         );
         apps::add_dual(&mut apps, &self.adb(&["-s", &target.id, "shell", &dual]).unwrap_or_default());
         if apps.is_empty() { Err("폰에서 앱 목록을 읽지 못했습니다. '새로고침'을 눌러 주세요.".into()) } else { Ok(apps) }
+    }
+
+    /// 폰의 알림과 다음에 쓸 `since`. `since` 뒤로 바뀐 것이 없으면 목록은 None이다.
+    pub fn notices(&self, target: &Target, since: &str) -> Result<(String, Option<Vec<Notice>>), String> {
+        let out = self.adb(&["-s", &target.id, "shell", &format!("since='{since}'\n{}", notices::SCRIPT)])?;
+        notices::parse(&out).ok_or_else(|| "폰에서 알림을 읽지 못했습니다.".into())
     }
 
     fn scrcpy(&self, exe: &str, target: &Target) -> Command {

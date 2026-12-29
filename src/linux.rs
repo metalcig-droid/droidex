@@ -107,6 +107,22 @@ fn read_phone(dir: &Path) -> Option<UsbPhone> {
     })
 }
 
+/// PC 화면에 알림을 띄운다. 폰의 내용이 PC의 알림 기록에 남지 않게 한다.
+pub fn popup(title: &str, text: &str) -> Result<(), String> {
+    // 알림 창은 내용의 <, &를 서식으로 읽는다.
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let status = Command::new("notify-send")
+        .args(["--app-name=DroiDex", "--icon=droidex", "--hint=int:transient:1", "--", title, &text])
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err("PC 팝업을 띄우려면 notify-send가 필요합니다. Ubuntu·Debian은 libnotify-bin, Fedora·Arch는 libnotify를 설치해 주세요.".into())
+        }
+        _ => Err("PC 팝업을 띄우지 못했습니다. PC의 알림 설정을 확인해 주세요.".into()),
+    }
+}
+
 /// 관리자 권한으로 폰 접근 규칙(udev)을 설치한다.
 pub fn fix_permission() -> Result<(), String> {
     let script = format!(
