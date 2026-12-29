@@ -301,7 +301,8 @@ impl eframe::App for App {
                 if !self.welcome && ui.button("처음 사용 안내").clicked() {
                     self.welcome = true;
                 }
-                if !self.welcome && self.pairing.is_none() && busy.is_none() && ui.button("케이블 없이 연결").clicked() {
+                if self.pairing.is_none() && busy.is_none() && ui.button("케이블 없이 연결").clicked() {
+                    self.welcome = false;
                     self.start_pairing(&ctx);
                 }
                 if !self.installed
