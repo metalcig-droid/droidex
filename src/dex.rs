@@ -28,6 +28,8 @@ const APP_SIZE: &str = "600x1000/200";
 
 /// scrcpy 버전을 올리면 이 값도 바꿔야 새 파일로 풀린다 (build.sh와 동일하게 유지).
 const BUNDLE_VERSION: &str = "scrcpy-5.2";
+/// 플립의 바깥 화면 번호
+const COVER_DISPLAY: &str = "1";
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -265,13 +267,22 @@ impl Tools {
     }
 
     /// DeX에서 창으로 썼던 앱은 폰이 그 상태를 기억해 작은 창으로 뜬다. 그러면 그 작업을 비우고 화면을 꽉 채워 다시 연다.
+    /// 플립을 접고 있으면 폰이 일부 앱을 바깥 화면으로 보내 창이 검게 남으므로 다시 옮긴다.
     fn fill_window(&self, target: &Target, app: &App, display: &str) {
+        let mut seen = 0;
         for _ in 0..10 {
             sleep(Duration::from_millis(300));
             let Ok(activities) = self.adb(&["-s", &target.id, "shell", "dumpsys activity activities"]) else {
                 return;
             };
-            if let Some(window) = layout::windows(&activities, display).first() {
+            if let Some(task) = layout::task_of(&activities, COVER_DISPLAY, app.user, &app.package) {
+                let _ = self.adb(&["-s", &target.id, "shell", "am", "display", "move-stack", task, display]);
+            } else if let Some(window) = layout::windows(&activities, display).first() {
+                seen += 1;
+                // 앱이 켜지는 도중에 바깥 화면으로 가기도 하므로 플립에서는 조금 더 지켜본다.
+                if seen < 4 && activities.contains(&format!("\nDisplay #{COVER_DISPLAY} ")) {
+                    continue;
+                }
                 if window.fullscreen.is_none() {
                     let open = layout::set_mode(display, layout::FULLSCREEN, &app.user.to_string(), &app.package);
                     let _ = self.adb(&["-s", &target.id, "shell", &format!("am stack remove {}; {open}", window.task)]);

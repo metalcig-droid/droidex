@@ -84,9 +84,32 @@ pub fn windows<'a>(dump: &'a str, display: &str) -> Vec<Window<'a>> {
     if has_desk { desk } else { apps }
 }
 
+/// `dumpsys activity activities`에서 해당 화면에 있는 앱의 작업 번호를 찾는다.
+pub fn task_of<'a>(dump: &'a str, display: &str, user: u32, package: &str) -> Option<&'a str> {
+    let header = format!("Display #{display} ");
+    let app = format!(" u{user} {package}/");
+    dump.lines()
+        .skip_while(|l| !l.starts_with(&header))
+        .skip(1)
+        .take_while(|l| !l.starts_with("Display #"))
+        .find(|l| l.trim_start().starts_with("* Hist ") && l.contains(&app))
+        .and_then(|l| Some(l.rsplit_once(" t")?.1.trim_end_matches('}')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_app_sent_to_cover_screen() {
+        let dump = "Display #1 (activities from top to bottom):\n\
+            \x20 * Task{4392277 #7791 type=standard A=9510389:com.kakao.talk U=95 visible=true mode=fullscreen sz=1}\n\
+            \x20   * Hist  #0: ActivityRecord{81181596 u95 com.kakao.talk/.activity.MainActivity t7791}\n\
+            Display #0 (activities from top to bottom):\n\
+            \x20   * Hist  #0: ActivityRecord{99894483 u0 com.kakao.talk/.activity.MainActivity t7752}\n";
+        assert_eq!(task_of(dump, "1", 95, "com.kakao.talk"), Some("7791"));
+        assert_eq!(task_of(dump, "1", 0, "com.kakao.talk"), None);
+    }
 
     #[test]
     fn finds_open_windows_on_dex_display() {
