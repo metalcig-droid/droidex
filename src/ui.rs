@@ -690,12 +690,14 @@ impl App {
 fn pairing_page(ui: &mut Ui, pairing: &Pairing, done: &AtomicBool) {
     title(ui, "폰으로 QR 코드를 찍어 주세요");
     lead(ui, "안드로이드 11 이상이면 케이블 없이 연결할 수 있습니다. 찍으면 자동으로 넘어갑니다.");
-    ui.add_space(4.0);
+    let text = "카메라 앱으로 찍으면 연결되지 않습니다. 폰의 '무선 디버깅' 화면 안에서 찍어 주세요.";
+    ui.label(RichText::new(text).font(FontId::new(16.0, bold())).color(ui.visuals().warn_fg_color));
+    ui.add_space(8.0);
     let steps = |ui: &mut Ui| {
         let steps = [
             "폰을 이 PC와 같은 공유기의 Wi-Fi에 연결합니다.",
             "폰의 설정 > 개발자 옵션 > '무선 디버깅'을 켜고, 글자 부분을 눌러 들어갑니다.",
-            "'QR 코드로 기기 페어링'을 누르고 이 코드를 찍습니다.",
+            "'QR 코드로 기기 페어링'을 누르고, 나오는 카메라 화면으로 이 코드를 찍습니다.",
         ];
         for (i, text) in steps.iter().enumerate() {
             numbered(ui, i + 1, None, text);
@@ -721,7 +723,6 @@ fn pairing_page(ui: &mut Ui, pairing: &Pairing, done: &AtomicBool) {
         &[
             "개발자 옵션이 없으면: 설정 > 휴대전화 정보 > 소프트웨어 정보에서 '빌드번호'를 7번 누르세요.",
             "무선 디버깅을 켤 수 없으면: 설정 > 보안 및 개인정보 보호 > '보안 위험 자동 차단'을 끄세요.",
-            "카메라 앱이 아니라 무선 디버깅 화면 안에서 찍어야 합니다.",
             "찍어도 넘어가지 않으면 PC와 폰이 같은 공유기인지, 방화벽이 DroiDex를 막지 않는지 확인하세요. 손님용(게스트) Wi-Fi에서는 안 될 수 있습니다.",
         ],
     );
